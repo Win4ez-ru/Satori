@@ -110,6 +110,7 @@ jobs:
           uv pip install --python .venv/bin/python pyinstaller==6.22.3
           .venv/bin/python -m satori.desktop.package --repository-directory "$PWD" --destination "$RUNNER_TEMP/Satori.app"
           python deployment/macos/check_bundle.py "$RUNNER_TEMP/Satori.app"
+          "$RUNNER_TEMP/Satori.app/Contents/Resources/places-native/SatoriPlaces" --self-test
 
   linux:
     runs-on: ubuntu-24.04

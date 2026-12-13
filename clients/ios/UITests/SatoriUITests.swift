@@ -18,6 +18,14 @@ import XCTest
         add(attachment)
     }
 
+    private func selectTab(_ title: String, in app: XCUIApplication) {
+        let tab = app.tabBars.buttons[title]
+        // The tab can exist behind a dismissing sheet or keyboard.
+        XCTAssertTrue(tab.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        tab.tap()
+        XCTAssertTrue(tab.wait(for: \.isSelected, toEqual: true, timeout: 5))
+    }
+
     func testFreeMeeting() {
         let app = preview()
         XCTAssertTrue(app.staticTexts["Telegram · Андрей"].waitForExistence(timeout: 15))
@@ -66,14 +74,16 @@ import XCTest
         XCTAssertTrue(app.buttons["Новый разговор"].waitForExistence(timeout: 5))
         keep("History", app)
         app.buttons["Готово"].firstMatch.tap()
-        app.tabBars.buttons["Сегодня"].tap()
+        XCTAssertTrue(app.buttons["Новый разговор"].waitForNonExistence(timeout: 5))
+        selectTab("Сегодня", in: app)
         XCTAssertTrue(app.staticTexts["Проверить макет корпуса"].waitForExistence(timeout: 5))
         keep("Today", app)
         app.buttons["openScheduleImport"].tap()
         XCTAssertTrue(app.textFields["year"].waitForExistence(timeout: 5))
         keep("Schedule", app)
         app.buttons["Готово"].firstMatch.tap()
-        app.tabBars.buttons["Настройки"].tap()
+        XCTAssertTrue(app.textFields["year"].waitForNonExistence(timeout: 5))
+        selectTab("Настройки", in: app)
         XCTAssertTrue(app.buttons["Проверить соединение"].waitForExistence(timeout: 5))
         keep("Settings", app)
     }
@@ -82,22 +92,30 @@ import XCTest
         let app = XCUIApplication()
         app.launchArguments = ["--mobile-synthetic"]
         app.launch()
-        let composer = app.descendants(matching: .any).matching(identifier: "chatComposer").firstMatch
+        let composer = app.textFields["chatComposer"]
         XCTAssertTrue(composer.waitForExistence(timeout: 15))
         XCTAssertFalse(app.buttons["sendMessage"].isEnabled)
         keep("First-launch", app)
-        composer.tap(); composer.typeText("Synthetic offline draft")
+        let draft = "Synthetic offline draft"
+        composer.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.keys.firstMatch.waitForExistence(timeout: 5))
+        // A single synthetic burst can drop characters before the first navigation.
+        for character in draft {
+            composer.typeText(String(character))
+        }
+        XCTAssertEqual(composer.value as? String, draft)
         app.buttons["Готово"].firstMatch.tap()
-        app.tabBars.buttons["Настройки"].tap()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
+        selectTab("Настройки", in: app)
         XCTAssertTrue(app.textFields["macURL"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "macFingerprint").firstMatch.exists)
         XCTAssertTrue(app.secureTextFields["macPairingCode"].exists)
         XCTAssertFalse(app.buttons["pairMac"].isEnabled)
         keep("Pairing", app)
-        app.tabBars.buttons["Разговор"].tap()
-        let restoredComposer = app.descendants(matching: .any).matching(identifier: "chatComposer").firstMatch
-        XCTAssertTrue(restoredComposer.waitForExistence(timeout: 5))
-        XCTAssertEqual(restoredComposer.value as? String, "Synthetic offline draft")
+        selectTab("Разговор", in: app)
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        XCTAssertEqual(composer.value as? String, draft)
         XCTAssertFalse(app.buttons["sendMessage"].isEnabled)
     }
 
@@ -106,7 +124,7 @@ import XCTest
         app.launchArguments = ["--mobile-synthetic"]
         app.launch()
         XCTAssertTrue(app.tabBars.buttons["Сегодня"].waitForExistence(timeout: 15))
-        app.tabBars.buttons["Сегодня"].tap()
+        selectTab("Сегодня", in: app)
         let open = app.buttons["openScheduleImport"]
         XCTAssertTrue(open.waitForExistence(timeout: 5)); open.tap()
         XCTAssertTrue(app.textFields["year"].waitForExistence(timeout: 5))

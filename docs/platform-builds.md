@@ -39,10 +39,12 @@ out="$(mktemp -d "$PWD/var/mac.XXXXXXXX")"
 .venv/bin/python -m satori.desktop.package --repository-directory "$PWD" \
   --destination "$out/Satori.app"
 python3.12 deployment/macos/check_bundle.py "$out/Satori.app"
+"$out/Satori.app/Contents/Resources/places-native/SatoriPlaces" --self-test
 ```
 
 Проверка сверяет локальную подпись и запускает встроенный рабочий процесс с новым
-временным профилем. Она не активирует личность и не устанавливает приложение. Сборка
+временным профилем. Самопроверка поиска мест выполняет синтетические сценарии без
+сетевого запроса к MapKit. Проверки не активируют личность и не устанавливают приложение. Сборка
 без отдельно проверенного SDK Telegram не доказывает готовность реального Telegram.
 
 Для проверки комплектации с Telegram используйте отдельный новый каталог вывода
