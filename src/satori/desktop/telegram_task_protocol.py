@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 
 TASK_PROTOCOL_PATH = "telegram/task_v1/protocol.json"
-TASK_PROTOCOL_SHA256 = "4f4fcfb8110d8a23c34c9cfea41d564f68f13d64268e67f9cce4178495683063"
+TASK_PROTOCOL_SHA256 = "7870c2417e6c67fd52aa386db7ae3c1c9262f214e75824fe87a87a617d3b3313"
 
 
 def verified_task_protocol(root: Path) -> None:

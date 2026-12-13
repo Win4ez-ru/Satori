@@ -3,7 +3,6 @@
 # ruff: noqa: RUF001 - intentional Russian user-facing text.
 
 import json
-import math
 import os
 import time
 from collections.abc import Callable
@@ -17,6 +16,11 @@ from zoneinfo import ZoneInfo
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from satori.application.assistant.action_contracts import AssistantIntent
+from satori.application.assistant.meeting_calendar import (
+    MeetingCalendarCheck,
+    cited_meeting_change,
+    grounded_meeting_followup,
+)
 from satori.application.assistant.routing import AssistantReadRoute, route_intent
 from satori.application.assistant.source_answer_contracts import (
     SourceCoverage,
@@ -29,6 +33,7 @@ from satori.application.assistant.source_answer_contracts import (
     SourceTaskRequest,
     SourceTaskScope,
     SourceTaskSnapshot,
+    monotonic_window_is_current,
 )
 from satori.application.assistant.source_answer_intake import (
     classify_source_answer_followup,
@@ -38,8 +43,10 @@ from satori.application.assistant.source_answer_intake import (
 )
 from satori.application.assistant.source_task_reads import (
     SOURCE_TASK_REFINEMENT,
+    clarified_telegram_contact,
     plan_mail_chat_read,
     source_task_window,
+    telegram_contact_prompt,
 )
 from satori.infrastructure.assistant.source_answer_lease import SourceTaskLeaseOwner
 
@@ -69,6 +76,8 @@ class SourceConversationCard:
     text: str
     status: str
     details: tuple[str, ...] = ()
+    offer_call_inbox: bool = False
+    telegram_citations: tuple[str, ...] = ()
 
 
 def _now() -> datetime:
@@ -123,6 +132,7 @@ class ConversationSourceController(QObject):
         self._tick_floor: float | None = None
         self._advancing = False
         self._answer_started = False
+        self._awaiting_meeting_time = False
         self._clearing = False
         self._timer = QTimer(self)
         self._timer.setInterval(500)
@@ -206,10 +216,9 @@ class ConversationSourceController(QObject):
             or context != (active.scope.identity_id, active.scope.session_id, provider)
             or active.scope.profile_id != self._profile_id
             or not active.created_at <= now < active.expires_at
-            or not math.isfinite(tick)
-            or not deadline - (active.expires_at - active.created_at).total_seconds()
-            <= tick
-            < deadline
+            or not monotonic_window_is_current(
+                tick, deadline, active.expires_at - active.created_at
+            )
             or (self._wall_floor is not None and now < self._wall_floor)
             or (self._tick_floor is not None and tick < self._tick_floor)
             or any(
@@ -289,7 +298,8 @@ class ConversationSourceController(QObject):
         calls_unavailable = not routing and calls_only and "calls" not in self._ports
         if calls_unavailable or (local_mail_query is None and not self._supported()):
             text = (
-                "Звонки ещё не подключены — я пока не могу посмотреть, кто звонил."
+                "У меня нет доступа к журналу звонков оператора. "
+                "Можно посмотреть сообщения, которые я сохранила в этом профиле."
                 if calls_unavailable
                 else "Для такой проверки нужен подключённый GPT. "
                 "Настрой его, и я смогу разобраться с письмами и сообщениями."
@@ -301,6 +311,7 @@ class ConversationSourceController(QObject):
                 intent.query,
                 text,
                 "unsupported" if calls_unavailable else "gpt_required",
+                offer_call_inbox=calls_unavailable,
             )
             self.changed.emit()
             return True
@@ -394,6 +405,34 @@ class ConversationSourceController(QObject):
             )
         return self._refine(text, "clarify")
 
+    def current_cited_telegram(self) -> bool:
+        card = self._card
+        return bool(
+            card and card.status == "answered" and card.telegram_citations and self._current()
+        )
+
+    def meeting_calendar_followup(self, text: str) -> MeetingCalendarCheck | None:
+        request, card, plan, snapshot = self._request, self._card, self._plan, self._snapshot
+        if (
+            request is None
+            or card is None
+            or plan is None
+            or snapshot is None
+            or not self.current_cited_telegram()
+        ):
+            return None
+        check = grounded_meeting_followup(
+            request,
+            plan,
+            snapshot,
+            answer=card.text,
+            citations=card.telegram_citations,
+            followup=text,
+            awaiting_time=self._awaiting_meeting_time,
+        )
+        self._awaiting_meeting_time = check is not None and check.start is None
+        return check
+
     def answer_followup(self, text: str) -> bool:
         if not is_source_answer_followup_question(text):
             return False
@@ -421,6 +460,14 @@ class ConversationSourceController(QObject):
         combined = request.user_text + SOURCE_TASK_REFINEMENT + text
         if not text.strip() or len(combined) > 8000 or not set(selected) <= set(request.sources):
             return False
+        sender = request.sender_literal if sources is not None else None
+        if (
+            status == "clarify"
+            and selected == ("telegram",)
+            and self._snapshot is not None
+            and telegram_contact_prompt(self._snapshot.coverage[0]) is not None
+        ):
+            sender = clarified_telegram_contact(text)
         return self._dispatch(
             AssistantIntent(
                 request_id=uuid4(),
@@ -437,7 +484,7 @@ class ConversationSourceController(QObject):
             monotonic_deadline=lease.monotonic_deadline,
             sources=selected,
             created_at=request.created_at,
-            sender_literal=request.sender_literal if sources is not None else None,
+            sender_literal=sender,
         )
 
     def _emit_command(self, operation: str) -> None:
@@ -541,16 +588,29 @@ class ConversationSourceController(QObject):
                 if answer.verdict == "found" and not answer.citations:
                     raise ValueError("source_answer_evidence_required")
                 self._pending = None
-                needs_contact = any(
-                    coverage.source == "telegram" and coverage.detail == "peer_ambiguous"
-                    for coverage in snapshot.coverage
+                needs_contact = (
+                    self._plan is not None
+                    and self._plan.telegram_match in {"peer", "peer_dialogue"}
+                    and any(telegram_contact_prompt(coverage) for coverage in snapshot.coverage)
+                )
+                change = (
+                    cited_meeting_change(request, self._plan, snapshot, answer.citations)
+                    if self._plan is not None and answer.verdict in {"found", "partial"}
+                    else None
                 )
                 self._card = SourceConversationCard(
                     request.request_id,
                     request.user_text,
-                    answer.text,
+                    change.description() if change is not None else answer.text,
                     "clarify" if needs_contact else "answered",
                     self._details(),
+                    telegram_citations=tuple(
+                        item.source_ref
+                        for item in snapshot.items
+                        if item.source == "telegram" and item.source_ref in answer.citations
+                    )
+                    if answer.verdict == "found" or change is not None
+                    else (),
                 )
                 self.changed.emit()
                 return
@@ -819,10 +879,13 @@ class ConversationSourceController(QObject):
                 if coverage.source == "telegram"
                 else ""
             )
-            if coverage.source == "telegram" and plan.telegram_match == "peer":
+            if coverage.source == "telegram" and plan.telegram_match in {"peer", "peer_dialogue"}:
                 scope = {
                     "peer_incoming": " Входящие из одного личного чата.",
                     "peer_history_incomplete": " Проверена часть входящих из личного чата.",
+                    "peer_dialogue": " Входящие и исходящие сообщения одного личного чата.",
+                    "peer_dialogue_recent": " Проверены последние реплики обеих сторон.",
+                    "peer_dialogue_incomplete": " Проверена часть переписки обеих сторон.",
                     "peer_ambiguous": " Нашлось несколько собеседников. Уточни фамилию или @имя.",
                     "peer_not_found": " Среди проверенных совпадений подходящего чата не было.",
                     "peer_lookup_incomplete": " Список совпадений по имени получен частично.",
@@ -874,6 +937,7 @@ class ConversationSourceController(QObject):
         self._batches.clear()
         self._bindings.clear()
         self._answer_started = False
+        self._awaiting_meeting_time = False
         self._wall_floor, self._tick_floor = None, None
         try:
             if request is not None:

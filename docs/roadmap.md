@@ -2,6 +2,10 @@
 
 ## Current scope
 
+The active engineering milestone is [phase 0](../PLAN.md). Build the existing clients
+and the mobile service from one source revision, preserving current runtime ownership,
+protocols and profile boundaries. Release 26 below describes the published baseline.
+
 The current release concerns the desktop connected assistant. It extends the existing
 source intake with a budgeted, read-only semantic route and repairs Telegram login
 and view lifecycle. See [ADR-0115](decisions/0115-practical-connected-assistant.md)

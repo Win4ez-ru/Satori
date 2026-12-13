@@ -5,7 +5,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import QObject, Signal
@@ -13,6 +13,10 @@ from PySide6.QtCore import QObject, Signal
 from satori.application.assistant.action_contracts import AssistantIntent
 from satori.application.assistant.dialogue_contracts import CalendarReadProposal, SourceInterval
 from satori.application.assistant.intents import parse_assistant_intent
+from satori.application.assistant.meeting_calendar import (
+    MeetingCalendarCheck,
+    meeting_calendar_summary,
+)
 from satori.application.assistant.reminder_contracts import ReminderRecord
 from satori.application.assistant.schedule_contracts import local_instant
 from satori.desktop.calendar_controller import CalendarController
@@ -53,6 +57,8 @@ class AssistantController(QObject):
         self._mail_lookup_handoff = mail_lookup_handoff
         self.card: TaskCard | None = None
         self._calendar_intent: AssistantIntent | None = None
+        self._meeting: MeetingCalendarCheck | None = None
+        self._meeting_current: Callable[[], bool] | None = None
         self.calendar.dialogue_changed.connect(self._calendar_changed)
         self.calendar.changed.connect(self._calendar_changed)
 
@@ -61,6 +67,8 @@ class AssistantController(QObject):
 
     def clear(self) -> None:
         self._calendar_intent = None
+        self._meeting = None
+        self._meeting_current = None
         self.calendar.clear_dialogue("cancelled")
         self.card = None
         self.changed.emit()
@@ -102,6 +110,8 @@ class AssistantController(QObject):
     ) -> None:
         """A mobile capability is checked before any source-owner property or call."""
         self._calendar_intent = None
+        self._meeting = None
+        self._meeting_current = None
         source = (
             "calendar"
             if intent.kind.startswith("calendar_")
@@ -279,6 +289,25 @@ class AssistantController(QObject):
                 target,
             )
 
+    def clear_stale_meeting(self) -> None:
+        if self._meeting_current is not None and not self._meeting_current():
+            self.clear()
+
+    def check_meeting(self, check: MeetingCalendarCheck, *, current: Callable[[], bool]) -> None:
+        if not current():
+            return
+        self._meeting_current = current
+        self._calendar_intent = None
+        self._meeting = check
+        self._read_calendar(
+            AssistantIntent(
+                kind="calendar_agenda",
+                request_id=uuid4(),
+                timezone=check.timezone,
+                day=check.day,
+            )
+        )
+
     def _read_calendar(self, intent: AssistantIntent) -> None:
         projection = self.calendar.status_projection
         if not projection.can_query_dialogue:
@@ -336,18 +365,26 @@ class AssistantController(QObject):
         self.calendar.submit_dialogue(proposal)
 
     def _calendar_changed(self) -> None:
+        self.clear_stale_meeting()
         intent = self._calendar_intent
         if intent is None:
             return
         answer = self.calendar.dialogue_answer
         if answer is not None and answer.proposal.proposal_id == intent.request_id:
             agenda = intent.kind == "calendar_agenda"
+            body = CalendarDialoguePanel._answer_text(answer, agenda_first=agenda)
+            if self._meeting is not None:
+                body = (
+                    meeting_calendar_summary(answer, self._meeting, as_of=self._clock())
+                    + "\n\n"
+                    + body
+                )
             self._show(
                 intent,
                 f"Календарь на {answer.proposal.day:%d.%m.%Y}"
                 if agenda
                 else "Интервалы без событий",
-                CalendarDialoguePanel._answer_text(answer, agenda_first=agenda),
+                body,
                 answer.receipt.status,
                 "Выбранные календари · EventKit",
                 "calendar",

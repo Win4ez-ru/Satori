@@ -25,7 +25,9 @@ class DeviceBindingRecoveryPlan(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    format: Literal["satori-device-binding-adoption-v1"] = "satori-device-binding-adoption-v1"
+    format: Literal["satori-device-binding-adoption-v1", "satori-stable-volume-enrollment-v2"] = (
+        "satori-device-binding-adoption-v1"
+    )
     owner_adoption_required: Literal[True] = True
     original_volume_proven: Literal[False] = False
     offline_runtime_required: Literal[True] = True
@@ -106,6 +108,6 @@ class DeviceBindingRecoveryReceipt(BaseModel):
 class DeviceBindingRecoveryPort(Protocol):
     """The existing ledger owner remains the only descriptor writer."""
 
-    def preview(self) -> DeviceBindingRecoveryPlan: ...
+    def preview(self, *, enroll_stable_volume: bool = False) -> DeviceBindingRecoveryPlan: ...
 
     def adopt(self, command: AdoptCurrentBindingFiles) -> DeviceBindingRecoveryReceipt: ...

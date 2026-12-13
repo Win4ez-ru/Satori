@@ -19,3 +19,12 @@ var/
 *.sqlite3
 *.sqlite-wal
 *.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+*.p12
+*.mobileprovision
+*.key
+*.pem
+ssh-target.json
+Satori-HTTPS.json

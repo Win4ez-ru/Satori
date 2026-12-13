@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from typing import Literal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -47,7 +48,9 @@ class CalendarDialogueSession:
         *,
         clock: Callable[[], datetime],
         audit: Callable[[CalendarDialogueAudit], None],
+        channel: Literal["local_ui", "paired_mobile"] = "local_ui",
     ) -> None:
+        self._channel = channel
         self._reads = reads
         self._chat_id = chat_id
         self._clock = clock
@@ -110,8 +113,10 @@ class CalendarDialogueSession:
             return None
         return pending
 
-    def consent(self, proposal: CalendarReadProposal) -> DisclosurePermit:
-        """Issue local-display consent from an explicit, exact foreground UI action."""
+    def consent(
+        self, proposal: CalendarReadProposal, *, expires_at: datetime | None = None
+    ) -> DisclosurePermit:
+        """Issue exact host-display consent bounded by its original task deadline."""
         self.clear()
         now = self._now()
         try:
@@ -131,8 +136,13 @@ class CalendarDialogueSession:
             read_grant_id=grant.grant_id,
             read_generation=grant.generation,
             resources=grant.resources,
+            channel=self._channel,
             issued_at=now,
-            expires_at=min(grant.expires_at, now + timedelta(minutes=5)),
+            expires_at=min(
+                grant.expires_at,
+                now + timedelta(minutes=5),
+                require_utc(expires_at) if expires_at is not None else now + timedelta(minutes=5),
+            ),
         )
         self._emit("consent_issued", now, permit_id=permit.permit_id)
         self._permit = permit
@@ -156,17 +166,26 @@ class CalendarDialogueSession:
             raise CalendarDialogueDenied("disclosure_revoked_or_expired")
         return now
 
-    def prepare(self, permit: DisclosurePermit) -> PendingCalendarRead:
+    def prepare(self, permit: DisclosurePermit, *, whole_day: bool = False) -> PendingCalendarRead:
         self._admit(permit)
         if self._consumed:
             raise CalendarDialogueDenied("one_read_per_consent")
         # Consume before preparation: downstream failure never re-arms a consent.
         self._consumed = True
-        request = self._reads.prepare_read(
-            permit.proposal.window.starts_at,
-            permit.proposal.window.ends_at,
-            permit.proposal.timezone,
-        )
+        if whole_day:
+            request = self._reads.prepare_day(permit.proposal.day, permit.proposal.timezone)
+            if (request.starts_at, request.ends_at) != (
+                permit.proposal.window.starts_at,
+                permit.proposal.window.ends_at,
+            ):
+                self.clear()
+                raise CalendarDialogueDenied("whole_day_window_mismatch")
+        else:
+            request = self._reads.prepare_read(
+                permit.proposal.window.starts_at,
+                permit.proposal.window.ends_at,
+                permit.proposal.timezone,
+            )
         pending = PendingCalendarRead(permit=permit, request=request)
         self._emit(
             "read_prepared",
@@ -223,7 +242,7 @@ class CalendarDialogueSession:
             )
         proposal = pending.permit.proposal
         try:
-            intervals = tuple((event, _interval(event)) for event in snapshot.occurrences)
+            intervals = tuple((event, occurrence_interval(event)) for event in snapshot.occurrences)
         except (ValueError, OverflowError):
             self.clear()
             return GroundedCalendarAnswer(
@@ -274,6 +293,7 @@ class CalendarDialogueSession:
                 "permit_id": permit.permit_id,
                 "grant_id": permit.read_grant_id,
                 "generation": permit.read_generation,
+                "source_kind": pending.request.resources[0].provider,
                 "principal": permit.proposal.principal,
                 "read_window": SourceInterval(
                     starts_at=pending.request.starts_at, ends_at=pending.request.ends_at
@@ -318,7 +338,7 @@ class CalendarDialogueSession:
         return answer
 
 
-def _interval(event: CalendarOccurrence) -> SourceInterval:
+def occurrence_interval(event: CalendarOccurrence) -> SourceInterval:
     if event.starts_at is not None and event.ends_at is not None:
         return SourceInterval(starts_at=event.starts_at, ends_at=event.ends_at)
     assert event.all_day_start is not None
@@ -342,7 +362,9 @@ def _unoccupied(
     cursor = window.starts_at
     minimum = timedelta(minutes=proposal.minimum_minutes)
     gaps: list[SourceInterval] = []
-    intervals = sorted((_interval(event) for event in events), key=lambda item: item.starts_at)
+    intervals = sorted(
+        (occurrence_interval(event) for event in events), key=lambda item: item.starts_at
+    )
     for item in intervals:
         start, end = (
             max(item.starts_at, window.starts_at),

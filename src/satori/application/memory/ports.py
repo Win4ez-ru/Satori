@@ -37,6 +37,7 @@ class EpisodicMemoryRepository(Protocol):
         scope: MemoryScope,
         interaction_id: str | None = None,
         include_archived: bool = False,
+        recent_limit: int | None = None,
     ) -> tuple[EpisodicMemory, ...]:
         """Return immutable episodic records for explicit debug/read use only."""
 

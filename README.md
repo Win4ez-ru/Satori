@@ -2,6 +2,11 @@
 
 [![CI](https://github.com/Win4ez-ru/Satori/actions/workflows/ci.yml/badge.svg)](https://github.com/Win4ez-ru/Satori/actions/workflows/ci.yml)
 
+This working branch brings the [iOS client](clients/ios/README.md), the [Linux
+service](deployment/mobile-linux/README.md) and the macOS client into the same checkout.
+See the [platform build guide](docs/platform-builds.md) and [phase 0 plan](PLAN.md).
+The badge tracks the default branch. The following release notes describe Satori 26.
+
 Satori is a local-first personal assistant and persistent digital character. The
 application owns its identity, memory, affect and relationships. Replaceable language
 models generate replies and propose updates, which typed application services validate

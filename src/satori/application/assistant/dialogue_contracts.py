@@ -83,7 +83,7 @@ class DisclosurePermit(DialogueDTO):
     read_grant_id: UUID
     read_generation: int = Field(ge=1)
     resources: tuple[CalendarSourceRef, ...] = Field(min_length=1, max_length=100, repr=False)
-    channel: Literal["local_ui"] = "local_ui"
+    channel: Literal["local_ui", "paired_mobile"] = "local_ui"
     issued_at: datetime
     expires_at: datetime
 
@@ -115,7 +115,7 @@ class CalendarSourceReceipt(DialogueDTO):
     permit_id: UUID
     grant_id: UUID
     generation: int = Field(ge=1)
-    source_kind: Literal["macos_eventkit"] = "macos_eventkit"
+    source_kind: Literal["macos_eventkit", "caldav"] = "macos_eventkit"
     principal: LocalPrincipal = Field(repr=False)
     read_window: SourceInterval = Field(repr=False)
     timezone: str
@@ -141,12 +141,16 @@ class CalendarSourceReceipt(DialogueDTO):
 
     @model_validator(mode="after")
     def coherent(self) -> "CalendarSourceReceipt":
+        if any(resource.provider != self.source_kind for resource in self.resources):
+            raise ValueError("receipt_source_kind_mismatch")
         if self.status in {"ok", "empty", "partial"}:
             if self.observed_at is None or self.fresh_until is None:
                 raise ValueError("successful_read_requires_freshness")
             if not self.observed_at < self.fresh_until:
                 raise ValueError("positive_freshness_required")
-            if (self.status == "partial") != (self.reason == "limit_reached"):
+            if (self.status == "partial") != (
+                self.reason in {"limit_reached", "unsupported_projection"}
+            ):
                 raise ValueError("incoherent_partial_receipt")
             if self.status != "partial" and self.reason is not None:
                 raise ValueError("successful_read_has_no_failure_reason")

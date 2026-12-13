@@ -20,6 +20,10 @@ from satori.application.assistant.source_answer_contracts import (
     SourceTaskRequest,
     SourceTaskSnapshot,
 )
+from satori.application.assistant.source_search_anchor import (
+    SourceAnchorProjection,
+    plan_named_incoming_contact,
+)
 from satori.application.assistant.source_task_reads import (
     SOURCE_TASK_REFINEMENT,
     source_task_window,
@@ -113,6 +117,7 @@ def batch(
                     {
                         "source": source,
                         "source_ref": source + ":PUBLIC-1",
+                        **({"telegram_chat_index": 1} if source == "telegram" else {}),
                         "observed_at": NOW.isoformat(),
                         "event_at": (NOW - timedelta(hours=1)).isoformat(),
                         "title": "PUBLIC Собеседование <b>ЁЖ</b>",
@@ -436,8 +441,12 @@ def test_local_day_cannot_widen_and_is_displayed_without_utc_date_rollover(
     assert "05.11.2026" not in h.controller.card.details[1]
 
 
-def test_ambiguous_telegram_contact_accepts_owner_surname_after_the_answer(
+@pytest.mark.parametrize(
+    "detail", ["peer_ambiguous", "peer_lookup_incomplete", "peer_unresolved", "peer_not_found"]
+)
+def test_unresolved_telegram_contact_accepts_owner_surname_after_the_answer(
     harness: Harness,
+    detail: str,
 ) -> None:
     h = harness
     intent = AssistantIntent(
@@ -459,15 +468,14 @@ def test_ambiguous_telegram_contact_accepts_owner_surname_after_the_answer(
         )
     )
     assert h.telegram.finished is not None
-    h.telegram.finished(
-        batch(first, search, "telegram", text="", status="partial", detail="peer_ambiguous")
-    )
+    h.telegram.finished(batch(first, search, "telegram", text="", status="partial", detail=detail))
     h.accept_answer(
         text="Нашла несколько Алексеев. Какая у него фамилия?", citations=[], verdict="partial"
     )
     assert h.controller.pending_clarification
     assert h.controller.answer_clarification("Алексей Иванов")
     assert h.request.user_text == first.user_text + SOURCE_TASK_REFINEMENT + "Алексей Иванов"
+    assert h.request.sender_literal == "Алексей Иванов"
     assert h.request.expires_at == first.expires_at
     assert h.request.sources == ("telegram",)
 
@@ -1011,3 +1019,295 @@ def test_production_window_source_bubble_never_overlaps_its_controls(
     assert not panel.details_button.isChecked()
     if phase == "planning":
         assert w.transcript.viewport().height() >= w.transcript.document().size().height()
+
+
+def test_cited_telegram_meeting_calendar_follows_owner_day_without_adopting_model_time(
+    harness: Harness,
+) -> None:
+    h = harness
+    assert h.controller.try_dispatch(
+        AssistantIntent(
+            request_id=uuid4(),
+            kind="source_answer",
+            timezone="Europe/Moscow",
+            query="О чём мы с Алексеем договорились в Telegram на пятницу?",
+            source="telegram",
+        )
+    )
+    search = h.accept_plan(plan().model_copy(update={"mail_query": None}))
+    assert h.telegram.finished is not None
+    h.telegram.finished(batch(h.request, search, "telegram", text="Подтверждаю встречу."))
+    h.accept_answer(text="Встреча в пятницу в 23:45.", citations=["telegram:PUBLIC-1"])
+    controller = h.controller
+    assert controller.meeting_calendar_followup("В 19:00") is None
+    check = controller.meeting_calendar_followup("А это не пересекается с моими планами?")
+    assert check is not None
+    assert check.day == NOW.date()
+    assert check.start is None
+    timed = controller.meeting_calendar_followup("В 19:00")
+    assert timed is not None
+    assert timed.start is not None
+    assert timed.start.isoformat(timespec="minutes") == "19:00"
+    assert controller.meeting_calendar_followup("Поставь встречу в календарь") is None
+    h.telegram.task_account_binding = None
+    assert controller.meeting_calendar_followup("А это не пересекается?") is None
+
+
+@pytest.fixture
+def answered_telegram_meeting(
+    window: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[SourceTaskRequest, str, Port]:
+    w, _ = window
+    w._calendar_identity, w._calendar_provider = str(uuid4()), "PUBLIC-provider:model"
+    w.supports_source_answers = True
+    w.process = NoChildProcess(w)
+    monkeypatch.setattr(w.process, "write", lambda raw: len(raw))
+    telegram = Port("telegram")
+    w.source_answer._ports = {"mail": Port("mail"), "telegram": telegram}
+    w.editor.setPlainText("Посмотри в Telegram, о чём мы с Алексеем договорились на пятницу?")
+    w.send()
+    request = w.source_answer._request
+    assert request is not None
+    start, end = source_task_window(request)
+    search = SourceSearchPlan(
+        status="search", telegram_query="Алексей", window_start=start, window_end=end
+    )
+    w.source_answer.accept_result(
+        str(request.request_id),
+        "plan",
+        {
+            "request_id": str(request.request_id),
+            "status": "planned",
+            "plan": search.model_dump(mode="json"),
+        },
+    )
+    assert telegram.finished is not None
+    message = "Встречаемся в пятницу в 19:00."
+    fixture = batch(request, search, "telegram", text=message)
+    observed = datetime.now(UTC)
+    item = fixture.items[0].model_copy(
+        update={"observed_at": observed, "event_at": request.created_at}
+    )
+    telegram.finished(fixture.model_copy(update={"observed_at": observed, "items": (item,)}))
+    w.source_answer.accept_result(
+        str(request.request_id),
+        "answer",
+        {
+            "request_id": str(request.request_id),
+            "status": "answered",
+            "answer": {"verdict": "found", "citations": [item.source_ref], "text": message},
+        },
+    )
+    found = w.source_answer.card
+    assert found is not None
+    assert found.status == "answered"
+    return request, message, telegram
+
+
+@pytest.mark.parametrize("followup", ["А что он сказал?", "А он согласился?"])
+def test_composer_carries_reply_question_to_the_same_telegram_dialogue(
+    window: Any,
+    answered_telegram_meeting: tuple[SourceTaskRequest, str, Port],
+    followup: str,
+) -> None:
+    w, requests = window
+    original, message, telegram = answered_telegram_meeting
+    deadline = w.source_answer._lease.monotonic_deadline
+    w.editor.setPlainText(followup)
+    w.send()
+    assert requests[-1][1]["source_answer"]["operation"] == "plan"
+    refined = w.source_answer._request
+    assert refined is not None
+    assert refined.request_id != original.request_id
+    assert refined.user_text == original.user_text + SOURCE_TASK_REFINEMENT + followup
+    assert message not in refined.user_text
+    assert refined.sources == ("telegram",)
+    assert refined.scope.session_id == original.scope.session_id
+    assert refined.scope.timezone == original.scope.timezone
+    assert (refined.created_at, refined.expires_at) == (original.created_at, original.expires_at)
+    assert w.source_answer._lease.monotonic_deadline == deadline
+    search = plan_named_incoming_contact(
+        refined,
+        (SourceAnchorProjection(ref="turn", kind="current_request", text=refined.user_text),),
+    )
+    assert search is not None
+    assert (search.telegram_match, search.telegram_query) == ("peer_dialogue", "Алексеем")
+    assert (search.window_start, search.window_end) == source_task_window(original)
+    w.source_answer.accept_result(
+        str(refined.request_id),
+        "plan",
+        {
+            "request_id": str(refined.request_id),
+            "status": "planned",
+            "plan": search.model_dump(mode="json"),
+        },
+    )
+    assert telegram.calls[-1] == refined
+    assert not w.source_answer._ports["mail"].calls
+
+
+@pytest.mark.parametrize("context", ["cleared", "expired", "account_changed"])
+def test_composer_never_reuses_a_stale_telegram_dialogue_for_a_reply_question(
+    window: Any,
+    answered_telegram_meeting: tuple[SourceTaskRequest, str, Port],
+    monkeypatch: pytest.MonkeyPatch,
+    context: str,
+) -> None:
+    w, requests = window
+    original, _, telegram = answered_telegram_meeting
+    if context == "cleared":
+        w.source_answer.clear()
+    elif context == "expired":
+        monkeypatch.setattr(w.source_answer, "_clock", lambda: original.expires_at)
+        monkeypatch.setattr(w.source_answer._owner, "_clock", lambda: original.expires_at)
+    else:
+        telegram.task_account_binding = None
+    followup = "А он согласился?"
+    w.editor.setPlainText(followup)
+    w.send()
+    assert requests[-1][1]["source_answer"]["operation"] == "route"
+    assert w.source_answer._request.user_text == followup
+    assert telegram.calls == [original]
+    assert not w.source_answer._ports["mail"].calls
+
+
+def test_composer_routes_corroborated_meeting_to_calendar_and_retires_on_binding_loss(
+    window: Any, answered_telegram_meeting: tuple[SourceTaskRequest, str, Port]
+) -> None:
+    from satori.application.assistant.meeting_calendar import MeetingCalendarCheck
+
+    w, requests = window
+    _, message, telegram = answered_telegram_meeting
+    before = list(requests)
+    w.editor.setPlainText("А это не пересекается с моими планами?")
+    w.send()
+    meeting = w.assistant._meeting
+    assert isinstance(meeting, MeetingCalendarCheck)
+    assert meeting.from_message
+    assert meeting.start is not None
+    assert meeting.start.isoformat() == "19:00:00"
+    assert requests == before
+    assert message not in w.transcript.toPlainText()
+    telegram.task_account_binding = None
+    w.source_answer.tick()
+    assert w.assistant.card is None
+    assert w.assistant._meeting is None
+
+
+@pytest.mark.parametrize(
+    ("reply", "corroborated"),
+    [
+        ("Договорились!", True),
+        ("Подтверждаю, я приду", True),
+        ("Да, буду", True),
+        ("Нет, отмена", False),
+        ("Лучше в пятницу в 21:00", False),
+        ("Я приду, но только после семи", False),
+    ],
+)
+def test_cited_meeting_checks_all_cited_telegram_messages(
+    harness: Harness,
+    reply: str,
+    corroborated: bool,
+) -> None:
+    h = harness
+    assert h.controller.try_dispatch(
+        AssistantIntent(
+            request_id=uuid4(),
+            kind="source_answer",
+            timezone="Europe/Moscow",
+            query="Что мы решили в Telegram на пятницу?",
+            source="telegram",
+        )
+    )
+    search = h.accept_plan(plan().model_copy(update={"mail_query": None}))
+    fixture = batch(h.request, search, "telegram", text="Давай в пятницу в 19:00.")
+    peer = fixture.items[0]
+    owner = peer.model_copy(update={"source_ref": "telegram:PUBLIC-2", "text": reply})
+    assert h.telegram.finished is not None
+    h.telegram.finished(fixture.model_copy(update={"items": (peer, owner)}))
+    h.accept_answer(
+        text="Встреча в пятницу в 19:00.", citations=[peer.source_ref, owner.source_ref]
+    )
+    check = h.controller.meeting_calendar_followup("А это не пересекается с моими планами?")
+    assert check is not None
+    assert check.from_message == corroborated
+    assert (check.start is not None) == corroborated
+    assert check.offer_creation == corroborated
+
+
+@pytest.mark.parametrize("both_cited", [True, False])
+def test_competing_chats_cannot_confirm_or_cancel_each_others_meetings(
+    harness: Harness, both_cited: bool
+) -> None:
+    h = harness
+    assert h.controller.try_dispatch(
+        AssistantIntent(
+            request_id=uuid4(),
+            kind="source_answer",
+            timezone="Europe/Moscow",
+            query="Посмотри в Telegram сообщения про встречу на пятницу.",
+            source="telegram",
+        )
+    )
+    search = h.accept_plan(plan().model_copy(update={"mail_query": None}))
+    fixture = batch(h.request, search, "telegram", text="Договорились в пятницу в 19:00.")
+    invite = fixture.items[0]
+    other = invite.model_copy(
+        update={
+            "source_ref": "telegram:PUBLIC-2",
+            "text": "Подтверждаю" if both_cited else "Отмена.",
+            "telegram_chat_index": 2,
+        }
+    )
+    assert h.telegram.finished is not None
+    h.telegram.finished(fixture.model_copy(update={"items": (invite, other)}))
+    h.accept_answer(
+        text="Встреча в пятницу в 19:00.",
+        citations=[invite.source_ref, other.source_ref] if both_cited else [invite.source_ref],
+    )
+    check = h.controller.meeting_calendar_followup("Это не пересекается?")
+    assert check is not None
+    assert (check.start is None) is both_cited
+    assert check.offer_creation is (not both_cited)
+
+
+@pytest.mark.parametrize(
+    ("reported_change", "change_text"),
+    [(True, "Отмена."), (False, "Не приду."), (False, "Встречаемся в пятницу в 21:00.")],
+)
+def test_cancelled_meeting_suppresses_slot_and_offer_even_after_explicit_time(
+    harness: Harness, reported_change: bool, change_text: str
+) -> None:
+    h = harness
+    assert h.controller.try_dispatch(
+        AssistantIntent(
+            request_id=uuid4(),
+            kind="source_answer",
+            timezone="Europe/Moscow",
+            query="О чём договорились в Telegram на пятницу?",
+            source="telegram",
+        )
+    )
+    search = h.accept_plan(plan().model_copy(update={"mail_query": None}))
+    message = "Договорились в пятницу в 19:00."
+    fixture = batch(h.request, search, "telegram", text=message)
+    peer = fixture.items[0]
+    updated = peer.model_copy(update={"source_ref": "telegram:PUBLIC-2", "text": change_text})
+    assert h.telegram.finished is not None
+    h.telegram.finished(
+        fixture.model_copy(update={"items": (peer,) if reported_change else (peer, updated)})
+    )
+    h.accept_answer(
+        text="Встреча отменена." if reported_change else message, citations=[peer.source_ref]
+    )
+    check = h.controller.meeting_calendar_followup("Это не пересекается?")
+    assert check is not None
+    assert check.start is None
+    assert check.disputed
+    explicit = h.controller.meeting_calendar_followup("В 19:00")
+    assert explicit is not None
+    assert explicit.start is not None
+    assert explicit.disputed
+    assert not explicit.offer_creation

@@ -4,8 +4,10 @@
 
 import re
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import UTC, date, time, timedelta
 from typing import Literal
+
+from satori.application.assistant.schedule_contracts import local_instant
 
 HOUR_WORDS = {
     "ноль": 0,
@@ -192,3 +194,40 @@ def resolve_calendar_day(text: str, *, anchor_date: date) -> CalendarDayResoluti
     if len(values) != 1:
         return CalendarDayResolution("ambiguous", "", spans)
     return CalendarDayResolution("resolved", next(iter(values)).isoformat(), spans)
+
+
+def parse_calendar_duration(text: str) -> int | None:
+    value = re.sub(r"\s+", " ", text.casefold()).strip()
+    value = re.sub(r"^на\s*", "", value)
+    if value in {"час", "один час"}:
+        return 60
+    if value == "полчаса":
+        return 30
+    if value in {"полтора часа", "полторачаса"}:
+        return 90
+    words = re.fullmatch(
+        r"(два|три|четыре) часа|"
+        r"(пять|шесть|семь|восемь|девять|десять|одиннадцать|двенадцать) часов",
+        value,
+    )
+    if words:
+        return HOUR_WORDS[words[1] or words[2]] * 60
+    match = re.fullmatch(r"(\d{1,3})\s*(мин(?:ут(?:у|ы)?)?|час(?:а|ов)?)", value)
+    if match is not None:
+        amount = int(match[1]) * (60 if match[2].startswith("час") else 1)
+        return amount if 5 <= amount <= 720 else None
+    return None
+
+
+def calendar_duration_until(day: date, start: time, end_text: str, timezone: str) -> int | None:
+    """Resolve an explicit local end on the same civil day, refusing gaps, folds and rollover."""
+    clock = parse_calendar_clock(end_text)
+    if clock is None or not clock[2]:
+        return None
+    try:
+        opens = local_instant(day, start, timezone).astimezone(UTC)
+        closes = local_instant(day, time(clock[0], clock[1]), timezone).astimezone(UTC)
+    except ValueError:
+        return None
+    minutes = int((closes - opens).total_seconds() // 60)
+    return minutes if 5 <= minutes <= 720 else None

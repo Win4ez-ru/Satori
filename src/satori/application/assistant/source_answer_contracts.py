@@ -23,6 +23,12 @@ from satori.application.assistant.contracts import require_utc
 SourceName = Literal["mail", "telegram", "calls"]
 
 
+def monotonic_window_is_current(tick: float, deadline: float, lifetime: timedelta) -> bool:
+    # Compare in the same direction as deadline construction. Subtracting the
+    # lifetime from a rounded deadline can place the start after the issuing tick.
+    return math.isfinite(tick) and tick < deadline <= tick + lifetime.total_seconds()
+
+
 class SourceAnswerError(ValueError):
     """Content-free failure; never includes source, user or provider text."""
 
@@ -117,7 +123,7 @@ class SourceSearchPlan(SourceDTO):
     mail_query: str | None = Field(default=None, min_length=1, max_length=440, repr=False)
     mail_headers_only: bool = False
     telegram_query: str | None = Field(default=None, min_length=1, max_length=512, repr=False)
-    telegram_match: Literal["text", "peer"] = "text"
+    telegram_match: Literal["text", "peer", "peer_dialogue"] = "text"
     window_start: datetime
     window_end: datetime
     used_context_refs: tuple[str, ...] = Field(default=(), max_length=24, repr=False)
@@ -140,7 +146,7 @@ class SourceSearchPlan(SourceDTO):
             or (self.status == "clarify") != (self.clarification is not None)
             or (self.status == "clarify" and (self.mail_query or self.telegram_query))
             or (self.mail_headers_only and (not self.mail_query or self.telegram_query))
-            or (self.telegram_match == "peer" and self.telegram_query is None)
+            or (self.telegram_match != "text" and self.telegram_query is None)
         ):
             raise ValueError("source_search_plan_invalid")
         return self
@@ -153,6 +159,11 @@ class SourceSearchPlan(SourceDTO):
 class SourceObservation(SourceDTO):
     source: SourceName
     source_ref: str = Field(min_length=1, max_length=256)
+    telegram_reply_to_ref: str | None = Field(
+        default=None, pattern=r"^telegram:(?:[a-f0-9]{32}|[a-f0-9]{64})$", repr=False
+    )
+    telegram_outgoing: bool | None = Field(default=None, strict=True, repr=False)
+    telegram_chat_index: int | None = Field(default=None, ge=1, le=20, repr=False)
     observed_at: datetime
     event_at: datetime | None = None
     title: str = Field(default="", max_length=500, repr=False)
@@ -166,6 +177,27 @@ class SourceObservation(SourceDTO):
     @classmethod
     def optional_utc(cls, value: datetime | None) -> datetime | None:
         return require_utc(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def telegram_chat_only(self) -> Self:
+        if self.source != "telegram" and (
+            self.telegram_chat_index is not None
+            or self.telegram_outgoing is not None
+            or self.telegram_reply_to_ref is not None
+        ):
+            raise ValueError("source_observation_chat_invalid")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_wire(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        value: dict[str, object] = handler(self)
+        if self.telegram_reply_to_ref is None:
+            value.pop("telegram_reply_to_ref", None)
+        if self.telegram_outgoing is None:
+            value.pop("telegram_outgoing", None)
+        if self.telegram_chat_index is None:
+            value.pop("telegram_chat_index", None)
+        return value
 
     @field_validator("source_ref")
     @classmethod

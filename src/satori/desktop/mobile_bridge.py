@@ -818,7 +818,7 @@ class MobileBridge(QObject):
                     "status": status,
                 },
             }
-        ).model_dump()
+        ).model_dump(exclude_unset=True)
 
     @staticmethod
     def _reminder(record: ReminderRecord) -> dict[str, object]:

@@ -15,7 +15,13 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from .contracts import DEFAULT_CAPABILITIES, DeviceContext, GatewayFault, ScopeBinding
+from .contracts import (
+    DEFAULT_CAPABILITIES,
+    SUPPORTED_CAPABILITIES,
+    DeviceContext,
+    GatewayFault,
+    ScopeBinding,
+)
 from .private_store import PrivateStore
 
 PAIRING_SECONDS = 120
@@ -65,7 +71,7 @@ class _Device(_Record):
     device_id: str
     name: str = Field(repr=False)
     token_hash: str = Field(pattern=r"^[0-9a-f]{64}$", repr=False)
-    capabilities: list[str] = Field(min_length=1, max_length=4)
+    capabilities: list[str] = Field(min_length=1, max_length=len(SUPPORTED_CAPABILITIES))
     issued_at: float = Field(ge=0)
     expires_at: float = Field(ge=0)
     revoked: bool = False
@@ -90,7 +96,7 @@ class _Device(_Record):
         if (
             "status" not in values
             or len(set(values)) != len(values)
-            or not set(values) <= DEFAULT_CAPABILITIES
+            or not set(values) <= SUPPORTED_CAPABILITIES
         ):
             raise ValueError("invalid_metadata")
         return values
@@ -137,6 +143,8 @@ class AuthOwner:
     Labels never identify devices. New grants always receive a new UUID and 256-bit
     random token. Pending codes are process-local and close on every authority change.
     Wall-clock high water is durable; monotonic high water fences this process too.
+    A host may opt into supported source capabilities, which still require explicit
+    pairing selection and a separate exact source grant at every actual read.
     """
 
     def __init__(
@@ -147,6 +155,7 @@ class AuthOwner:
         *,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
+        allowed_capabilities: frozenset[str] = DEFAULT_CAPABILITIES,
     ) -> None:
         self._lock = RLock()
         self._store = store
@@ -158,6 +167,14 @@ class AuthOwner:
         self._failed = False
         self._state: _State | None = None
         try:
+            if (
+                type(allowed_capabilities) is not frozenset
+                or "status" not in allowed_capabilities
+                or any(type(item) is not str for item in allowed_capabilities)
+                or not allowed_capabilities <= SUPPORTED_CAPABILITIES
+            ):
+                raise ValueError("invalid_allowed_capabilities")
+            self._allowed_capabilities = allowed_capabilities
             self._transport_id = _text(transport_id, 256)
             loaded = store.read_json(_STATE_NAME)
             if loaded is not None:
@@ -247,9 +264,9 @@ class AuthOwner:
             self._pairing = None
             if (
                 not isinstance(capabilities, (list, tuple, set, frozenset))
-                or len(capabilities) > len(DEFAULT_CAPABILITIES)
+                or len(capabilities) > len(self._allowed_capabilities)
                 or any(type(item) is not str for item in capabilities)
-                or not set(capabilities) <= DEFAULT_CAPABILITIES
+                or not set(capabilities) <= self._allowed_capabilities
             ):
                 raise GatewayFault("forbidden", 403)
             selected = frozenset(capabilities) | {"status"}
@@ -352,7 +369,7 @@ class AuthOwner:
             raise GatewayFault("device_revoked", 401)
         if wall >= state.device.expires_at:
             raise GatewayFault("device_expired", 401)
-        if state.device.revoked:
+        if state.device.revoked or not set(state.device.capabilities) <= self._allowed_capabilities:
             raise GatewayFault("device_revoked", 401)
         return state.device
 
@@ -378,6 +395,12 @@ class AuthOwner:
                 raise GatewayFault("unauthorized", 401)
             device = self._live_device(state, wall)
             return self._context(state, device)
+
+    def paired_device(self) -> DeviceContext:
+        """Local owner view for selecting the current device, without its bearer token."""
+        with self._lock:
+            state, wall, _ = self._synchronize()
+            return self._context(state, self._live_device(state, wall))
 
     def revalidate(self, context: DeviceContext) -> None:
         with self._lock:

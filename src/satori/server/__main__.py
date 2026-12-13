@@ -15,12 +15,12 @@ from pydantic import SecretStr, ValidationError
 
 from satori.config import OpenAIModelProfile
 from satori.infrastructure.providers.openai_http import OpenAIHttpClient
-from satori.server.budget import BudgetedOpenAITransport, PriceAssumptions
-from satori.server.openai_runtime import (
-    OPENAI_ROLES,
-    budget_model_for_role,
-    build_openai_providers,
-    build_openai_settings,
+from satori.server.budget import PriceAssumptions
+from satori.server.mobile_operator import MobileOperator, icloud_http
+from satori.server.openai_runtime import build_openai_settings
+from satori.server.provider_attestation import (
+    OpenAIProviderAttestation,
+    build_budgeted_openai_providers,
 )
 from satori.server.runtime import HeadlessCommand, HeadlessError, HeadlessRuntime
 from satori.server.usage import UsageLedger
@@ -81,6 +81,13 @@ async def serve_private_stream(
 async def _run(arguments: argparse.Namespace) -> dict[str, object]:
     client: OpenAIHttpClient | None = None
     ledger: UsageLedger | None = None
+    attestation: OpenAIProviderAttestation | None = None
+    mobile = arguments.operation == "serve-mobile"
+    if not mobile and (arguments.icloud_read or arguments.private_bind or arguments.calendar_only):
+        raise ValueError("mobile_options_require_serve_mobile")
+    if arguments.calendar_only and (arguments.openai or not arguments.icloud_read):
+        raise ValueError("calendar_only_requires_icloud_without_model")
+    calendar = icloud_http() if arguments.icloud_read else None
     if arguments.openai:
         key = os.environ.get("SATORI_OPENAI_API_KEY", "")
         if (
@@ -112,18 +119,15 @@ async def _run(arguments: argparse.Namespace) -> dict[str, object]:
                 now.strftime("%Y-%m"), int(arguments.model_budget_rub * 1_000_000)
             )
             client = OpenAIHttpClient(settings.openai_base_url, key)
-            transports = {
-                role: BudgetedOpenAITransport(
-                    client, ledger, role, prices, model=budget_model_for_role(settings, role)
-                )
-                for role in OPENAI_ROLES
-            }
-            providers = build_openai_providers(settings, transports)
+            providers, attestation = build_budgeted_openai_providers(
+                arguments.data_directory, settings, client, ledger, prices
+            )
             runtime = HeadlessRuntime(
                 arguments.data_directory,
                 arguments.repository_directory,
                 providers=providers,
                 runtime_settings=settings,
+                provider_attestation=attestation,
             )
         except Exception:
             if client is not None:
@@ -132,15 +136,28 @@ async def _run(arguments: argparse.Namespace) -> dict[str, object]:
             raise
     else:
         if (
-            arguments.operation != "check"
-            or arguments.model_profile != OpenAIModelProfile.ALL_LUNA.value
-        ):
+            arguments.operation != "check" and not (mobile and arguments.calendar_only)
+        ) or arguments.model_profile != OpenAIModelProfile.ALL_LUNA.value:
             raise ValueError("explicit_openai_mode_required")
-        runtime = HeadlessRuntime(arguments.data_directory, arguments.repository_directory)
+        runtime = HeadlessRuntime(
+            arguments.data_directory,
+            arguments.repository_directory,
+            mobile_calendar_only=arguments.calendar_only,
+        )
     try:
         await runtime.start()
         try:
-            if arguments.operation == "serve-stdio":
+            if mobile:
+                operator = MobileOperator(
+                    runtime,
+                    arguments.data_directory / "server-mobile",
+                    timezone=arguments.timezone,
+                    port=arguments.port,
+                    private_bind=arguments.private_bind,
+                    calendar_http=calendar,
+                )
+                await operator.serve(sys.stdin, sys.stdout)
+            elif arguments.operation == "serve-stdio":
                 await serve_private_stream(runtime, sys.stdin, sys.stdout)
         finally:
             result = await runtime.close()
@@ -150,13 +167,15 @@ async def _run(arguments: argparse.Namespace) -> dict[str, object]:
         if client is not None:
             client.close()
         if ledger is not None:
+            if attestation is not None:
+                attestation.retire()
             ledger.close()
     return result
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Satori private headless operator worker")
-    parser.add_argument("operation", choices=["check", "serve-stdio"])
+    parser.add_argument("operation", choices=["check", "serve-stdio", "serve-mobile"])
     parser.add_argument("--data-directory", type=Path, required=True)
     parser.add_argument("--repository-directory", type=Path, required=True)
     parser.add_argument("--openai", action="store_true")
@@ -170,6 +189,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rub-per-usd-ceiling", type=_money)
     parser.add_argument("--tariff-reviewed-utc", type=_utc_date)
     parser.add_argument("--tariff-expires-utc", type=_utc_date)
+    parser.add_argument("--private-bind", help="Exact private VPN/LAN IP; default is loopback")
+    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--timezone", default="Europe/Moscow")
+    parser.add_argument(
+        "--icloud-read",
+        action="store_true",
+        help="Allow explicit calendar discovery and read grants",
+    )
+    parser.add_argument(
+        "--calendar-only",
+        action="store_true",
+        help="Serve deterministic calendar reads without a model",
+    )
     arguments = parser.parse_args(argv)
     logging.disable(logging.CRITICAL)
     try:

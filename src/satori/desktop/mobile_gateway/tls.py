@@ -69,6 +69,7 @@ class TLSIdentity:
     private_key: Path
     host: str
     sha256: str
+    client_ca: Path | None = None
 
     def transport_id(self, port: int) -> str:
         return authority(self.host, port) + "/" + self.sha256
@@ -79,6 +80,10 @@ class TLSIdentity:
             context.minimum_version = ssl.TLSVersion.TLSv1_2
             context.options |= ssl.OP_NO_COMPRESSION
             context.load_cert_chain(str(self.certificate), str(self.private_key))
+            if self.client_ca is not None:
+                context.minimum_version = ssl.TLSVersion.TLSv1_3
+                context.load_verify_locations(cafile=str(self.client_ca))
+                context.verify_mode = ssl.CERT_REQUIRED
             return context
         except (OSError, ValueError, ssl.SSLError):
             raise GatewayFault("operation_failed", 503) from None

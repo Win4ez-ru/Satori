@@ -554,3 +554,66 @@ def test_natural_calendar_request_reuses_selected_calendar_owner(
         assert not list(tmp_path.iterdir())
     finally:
         reminders.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("hour", "expected", "offer"),
+    [
+        (9, "уже наступило", False),
+        (10, "уже наступило", False),
+        (11, "уже наступило", False),
+        (15, "уже наступило", False),
+        (19, "пересечений", True),
+        (None, "На какое время", False),
+    ],
+)
+def test_meeting_uses_fresh_agenda_and_only_offers_creation(
+    app: QApplication,
+    tmp_path: Path,
+    hour: int | None,
+    expected: str,
+    offer: bool,
+) -> None:
+    from datetime import time
+
+    from satori.application.assistant.meeting_calendar import MeetingCalendarCheck
+
+    calendar = CalendarDouble()
+    assistant = dispatcher(calendar, ReminderController(tmp_path))
+    assistant.check_meeting(
+        MeetingCalendarCheck(NOW.date(), "Europe/Moscow", time(hour) if hour is not None else None),
+        current=lambda: True,
+    )
+    assert len(calendar.proposals) == 1
+    assert calendar.proposals[0].kind == "agenda"
+    calendar.answer = answered(calendar.proposals[0])
+    calendar.dialogue_changed.emit()
+    assert assistant.card is not None
+    assert expected in assistant.card.body
+    assert ("Добавить встречу?" in assistant.card.body) is offer
+    assert len(calendar.proposals) == 1
+
+
+def test_meeting_start_passes_before_the_fresh_receipt_is_displayed(
+    app: QApplication, tmp_path: Path
+) -> None:
+    from datetime import time
+
+    from satori.application.assistant.meeting_calendar import MeetingCalendarCheck
+
+    now = NOW
+    calendar = CalendarDouble()
+    assistant = AssistantController(
+        cast(CalendarController, calendar), ReminderController(tmp_path), clock=lambda: now
+    )
+    assistant.check_meeting(
+        MeetingCalendarCheck(now.date(), "Europe/Moscow", time(15, 1)), current=lambda: True
+    )
+    calendar.answer = answered(calendar.proposals[0])
+    now += timedelta(minutes=2)
+    assert calendar.answer.receipt.fresh_until is not None
+    assert now < calendar.answer.receipt.fresh_until
+    calendar.dialogue_changed.emit()
+    assert assistant.card is not None
+    assert "уже наступило" in assistant.card.body
+    assert "Добавить встречу?" not in assistant.card.body

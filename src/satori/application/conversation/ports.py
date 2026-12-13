@@ -69,6 +69,21 @@ class ConversationHistoryRepository(Protocol):
     ) -> ConversationHistorySnapshot:
         """Return immutable history without ORM objects or hidden prompt content."""
 
+    def get_history_window(
+        self,
+        *,
+        scope: MemoryScope,
+        session_id: str | None,
+        session_limit: int,
+        interaction_limit: int,
+    ) -> tuple[ConversationHistorySnapshot, bool]:
+        """Return recent scoped sessions and visible interactions, plus whether either was cut."""
+
+    def find_visible_request(
+        self, *, scope: MemoryScope, session_id: str, client_request_id: str
+    ) -> ConversationInteraction | None:
+        """Return a single admitted interaction in the requested session and partition."""
+
     def list_recent_completed(
         self,
         *,

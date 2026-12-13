@@ -120,7 +120,26 @@ class HistoryData(WireModel):
     truncated: bool
 
 
+class MeetingOverlap(WireModel):
+    title: Annotated[str, Field(min_length=1, max_length=512)]
+    start: str
+    end: str
+
+
+class MeetingPreview(WireModel):
+    title: Annotated[str, Field(min_length=1, max_length=512)]
+    peer: Annotated[str, Field(max_length=100)] | None
+    start: str
+    end: str | None
+    timezone: str
+    availability: Literal["free", "conflict", "duration_needed", "unavailable"]
+    canAdd: bool
+    overlap: MeetingOverlap | None
+
+
 class Card(WireModel):
+    meeting: MeetingPreview | None = Field(default=None, repr=False)
+    calendarWriteConfirmed: bool = False
     type: Literal[
         "calendar",
         "reminder",
@@ -306,7 +325,13 @@ def response_data(
         if (
             isinstance(card, dict)
             and card.get("type") == "calendar"
-            and "source.calendar" not in context.capabilities
+            and (
+                "source.calendar" not in context.capabilities
+                or (
+                    card.get("source") == "telegram+calendar"
+                    and "source.telegram" not in context.capabilities
+                )
+            )
         ):
             raise GatewayFault("source_grant_required", 403)
     while True:

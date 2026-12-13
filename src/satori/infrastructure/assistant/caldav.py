@@ -13,9 +13,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, TypeVar
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from satori.application.assistant.calendar_actions_contracts import (
+    CalendarActionCatalog,
     CalendarActionCode,
     CalendarActionError,
     CalendarActionScope,
@@ -330,6 +331,46 @@ class ICloudCalDAVAdapter:
             raise CalDAVError("caldav_scope_mismatch")
         return collection
 
+    def _refresh_collection(
+        self, operation: _Operation, collection: _Collection, before_read: Callable[[], None]
+    ) -> _Collection:
+        fresh = self._props(operation, collection.url, before_read, _CATALOG_PROPS)
+        if (
+            len(fresh) != 1
+            or fresh[0].failed
+            or resolve_icloud_href(collection.url, fresh[0].href) != collection.url
+        ):
+            raise CalDAVError("caldav_response_invalid")
+        return self._collection(fresh[0], collection.url)
+
+    async def action_catalog(
+        self, scope: CalendarActionScope, *, before_read: Callable[[], None]
+    ) -> CalendarActionCatalog:
+        if scope.provider != "caldav":
+            raise CalDAVError("caldav_scope_mismatch")
+        source = CalendarSourceRef(
+            provider="caldav", account_id=scope.account_id, calendar_id=scope.calendar_id
+        )
+        current = await self._run(
+            lambda operation: self._refresh_collection(
+                operation, self._selected(source), before_read
+            ),
+            30,
+        )
+        before_read()
+        descriptor = current.descriptor
+        return CalendarActionCatalog(
+            scope=scope,
+            revision=uuid4(),
+            observed_at=self._now(),
+            full_access=current.query_supported,
+            writable=descriptor.writable is True,
+            supports_events=descriptor.supports_events is True,
+            subscribed=descriptor.source_kind == "subscribed",
+            calendar_title=descriptor.title,
+            account_title=descriptor.account_title,
+        )
+
     def _query(
         self,
         operation: _Operation,
@@ -511,13 +552,7 @@ class ICloudCalDAVAdapter:
 
         def work(operation: _Operation) -> CalendarProviderReceipt:
             collection = self._attempt_collection(attempt)
-            fresh = self._props(operation, collection.url, source_read, _CATALOG_PROPS)
-            if (
-                len(fresh) != 1
-                or resolve_icloud_href(collection.url, fresh[0].href) != collection.url
-            ):
-                raise CalDAVError("caldav_response_invalid")
-            current = self._collection(fresh[0], collection.url)
+            current = self._refresh_collection(operation, collection, source_read)
             if (
                 current.descriptor.writable is not True
                 or current.descriptor.supports_events is not True
@@ -532,8 +567,12 @@ class ICloudCalDAVAdapter:
                 command.timezone,
                 source_read,
             )
-            if missing or limit or any(item.status != "cancelled" for item in items):
-                return self._receipt(attempt, "rejected", reason="calendar_action_request_conflict")
+            if missing or limit:
+                return self._receipt(
+                    attempt, "rejected", reason="calendar_action_incomplete_coverage"
+                )
+            if any(item.status != "cancelled" for item in items):
+                return self._receipt(attempt, "rejected", reason="calendar_action_interval_busy")
             url = self._resource_url(current, attempt)
 
             def effect_guard() -> None:

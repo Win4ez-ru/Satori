@@ -445,9 +445,9 @@ class SQLAlchemyConversationHistoryRepository:
         self._session.flush()
         return self._map_interaction(row)
 
-    def get_history(
-        self, *, scope: MemoryScope, session_id: str | None = None
-    ) -> ConversationHistorySnapshot:
+    def _history_queries(
+        self, scope: MemoryScope, session_id: str | None
+    ) -> tuple[Select[tuple[ConversationSessionRow]], Select[tuple[ConversationInteractionRow]]]:
         partition = (
             ConversationSessionRow.identity_id == scope.identity_id,
             ConversationSessionRow.counterparty_id == scope.counterparty_id,
@@ -460,10 +460,17 @@ class SQLAlchemyConversationHistoryRepository:
             .where(*partition, _admitted(self._session))
         )
         if session_id is not None:
-            session_query = session_query.where(ConversationSessionRow.session_id == session_id)
             interaction_query = interaction_query.where(
                 ConversationInteractionRow.session_id == session_id
             )
+        return session_query, interaction_query
+
+    def get_history(
+        self, *, scope: MemoryScope, session_id: str | None = None
+    ) -> ConversationHistorySnapshot:
+        session_query, interaction_query = self._history_queries(scope, session_id)
+        if session_id is not None:
+            session_query = session_query.where(ConversationSessionRow.session_id == session_id)
         session_rows = tuple(
             self._session.execute(
                 session_query.order_by(
@@ -483,6 +490,44 @@ class SQLAlchemyConversationHistoryRepository:
             sessions=tuple(self._map_session(row) for row in session_rows),
             interactions=tuple(self._map_interaction(row) for row in interaction_rows),
         )
+
+    def get_history_window(
+        self,
+        *,
+        scope: MemoryScope,
+        session_id: str | None,
+        session_limit: int,
+        interaction_limit: int,
+    ) -> tuple[ConversationHistorySnapshot, bool]:
+        session_query, interaction_query = self._history_queries(scope, session_id)
+        sessions = self._session.scalars(
+            session_query.order_by(
+                ConversationSessionRow.started_at.desc(), ConversationSessionRow.session_id.desc()
+            ).limit(session_limit + 1)
+        ).all()
+        interactions = self._session.scalars(
+            interaction_query.order_by(
+                ConversationInteractionRow.started_at.desc(),
+                ConversationInteractionRow.interaction_id.desc(),
+            ).limit(interaction_limit + 1)
+        ).all()
+        # The extra rows are sentinels. Read message bodies only for visible results.
+        snapshot = ConversationHistorySnapshot(
+            sessions=tuple(self._map_session(row) for row in reversed(sessions[:session_limit])),
+            interactions=tuple(
+                self._map_interaction(row) for row in reversed(interactions[:interaction_limit])
+            ),
+        )
+        return snapshot, len(sessions) > session_limit or len(interactions) > interaction_limit
+
+    def find_visible_request(
+        self, *, scope: MemoryScope, session_id: str, client_request_id: str
+    ) -> ConversationInteraction | None:
+        _, query = self._history_queries(scope, session_id)
+        row = self._session.scalar(
+            query.where(ConversationInteractionRow.client_request_id == client_request_id)
+        )
+        return self._map_interaction(row) if row is not None else None
 
     def list_recent_completed(
         self,

@@ -1,5 +1,7 @@
 """Single-attempt transient source question, with no canonical reply or learning."""
 
+# ruff: noqa: RUF001 - Russian user-facing text.
+
 from collections.abc import Callable
 from datetime import datetime, timedelta
 
@@ -15,6 +17,40 @@ from satori.application.assistant.source_answer_reasoning import (
     CoreSourceAnswerReasoner,
     PreparedSourceContext,
 )
+from satori.application.assistant.source_task_reads import telegram_contact_prompt
+
+
+def _empty_peer_answer(
+    plan: SourceSearchPlan, snapshot: SourceTaskSnapshot
+) -> SourceTaskAnswer | None:
+    if (
+        plan.telegram_match not in {"peer", "peer_dialogue"}
+        or snapshot.items
+        or len(snapshot.coverage) != 1
+        or snapshot.coverage[0].source != "telegram"
+    ):
+        return None
+    coverage = snapshot.coverage[0]
+    if prompt := telegram_contact_prompt(coverage):
+        return SourceTaskAnswer(text=prompt, verdict="partial")
+    if coverage.status == "unavailable":
+        return SourceTaskAnswer(
+            text="Не могу прочитать этот чат. Проверь подключение Telegram в настройках Сатори.",
+            verdict="unknown",
+        )
+    if coverage.status == "error":
+        return SourceTaskAnswer(
+            text="Telegram не завершил поиск. Попробуй ещё раз.", verdict="unknown"
+        )
+    if coverage.status == "partial":
+        return SourceTaskAnswer(
+            text="Проверка Telegram была неполной. Среди проверенных сообщений совпадений нет.",
+            verdict="partial",
+        )
+    kind = "входящих сообщений" if plan.telegram_match == "peer" else "сообщений"
+    return SourceTaskAnswer(
+        text=f"В этом чате за проверенный период подходящих {kind} не нашла.", verdict="no_match"
+    )
 
 
 class SourceAnswerService:
@@ -110,9 +146,11 @@ class SourceAnswerService:
             raise SourceAnswerError("source_answer_not_prepared")
         self._answer_started = True
         try:
-            answer = await self._reasoner.answer(
-                self.request, self._plan, value, self._context, self.require
-            )
+            answer = _empty_peer_answer(self._plan, value)
+            if answer is None:
+                answer = await self._reasoner.answer(
+                    self.request, self._plan, value, self._context, self.require
+                )
             self.require()
             return answer
         finally:

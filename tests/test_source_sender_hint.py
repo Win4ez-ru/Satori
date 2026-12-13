@@ -154,3 +154,77 @@ def test_literal_hint_still_cannot_emit_operators_or_controls(hint: str) -> None
             task,
             (SourceAnchorProjection(ref="owner", kind="current_request", text=task.user_text),),
         )
+
+
+def test_explicit_contact_refinement_uses_new_sender_without_a_planning_call() -> None:
+    from satori.application.assistant.source_task_reads import SOURCE_TASK_REFINEMENT
+
+    text = PUBLIC_REQUEST + SOURCE_TASK_REFINEMENT + "Учебный Контакт"
+    task = task_with_hint(text, "Учебный Контакт")
+    projection = SourceAnchorProjection(ref="owner", kind="current_request", text=text)
+    plan = plan_named_incoming_contact(task, (projection,))
+    assert plan is not None
+    assert plan.telegram_match == "peer"
+    assert plan.telegram_query == "Учебный Контакт"
+
+
+@pytest.mark.parametrize(
+    ("question", "contact"),
+    [
+        ("Посмотри в Telegram, о чём мы с Львом договорились на субботу?", "Львом"),
+        ("О чем мы договорились с @demo_peer на среду в 18:30?", "@demo_peer"),
+        ("В телеграме, о чём мы с «Учебный контакт» договорились?", "Учебный контакт"),
+        ("Посмотри в Телеграме, о чём мы договорились. Собеседник: Лев.", "Лев"),
+        ("О чём мы договорились в чате «Учебный  контакт»?", "Учебный контакт"),
+        (
+            "Посмотри в Telegram, о чём мы договорились на среду в чате «Учебный контакт»?",
+            "Учебный контакт",
+        ),
+    ],
+)
+def test_agreement_plans_both_sides_only_for_the_named_peer(question: str, contact: str) -> None:
+    task = request(question)
+    projection = SourceAnchorProjection(ref="owner", kind="current_request", text=question)
+    plan = plan_named_incoming_contact(task, (projection,))
+    assert plan is not None
+    assert plan.telegram_match == "peer_dialogue"
+    assert plan.mail_query == f'"{contact}"'
+    assert task_search_admission(task, plan, "telegram", task.created_at) == contact
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Что мне писал Лев?",
+        "Что Лев писал о том, о чём мы с Львом договорились?",
+        "Переведи: «о чём мы с Львом договорились»",
+        "Не проверяй, о чём мы с Львом договорились.",
+        "Мы с Львом договорились про субботу.",
+        "О чём мы с Львом и Марией договорились?",
+    ],
+)
+def test_peer_dialogue_cannot_expand_an_incoming_topic_or_quoted_request(question: str) -> None:
+    original = request("О чём мы с Львом договорились?")
+    projection = SourceAnchorProjection(
+        ref="owner", kind="current_request", text=original.user_text
+    )
+    plan = plan_named_incoming_contact(original, (projection,))
+    assert plan is not None
+    forged_request = original.model_copy(update={"user_text": question})
+    with pytest.raises(SourceAnswerError, match="dialogue_scope_invalid"):
+        task_search_admission(forged_request, plan, "telegram", original.created_at)
+
+
+def test_agreement_contact_refinement_rebinds_the_chat_and_preserves_window() -> None:
+    from satori.application.assistant.source_task_reads import SOURCE_TASK_REFINEMENT
+
+    text = "О чём мы с Львом договорились на субботу?" + SOURCE_TASK_REFINEMENT + "Учебный Контакт"
+    task = request(text)
+    projection = SourceAnchorProjection(ref="owner", kind="current_request", text=text)
+    plan = plan_named_incoming_contact(task, (projection,))
+    assert plan is not None
+    assert plan.telegram_match == "peer_dialogue"
+    assert task_search_admission(task, plan, "telegram", task.created_at) == "Учебный Контакт"
+    wrong = plan.model_copy(update={"telegram_query": "Львом"})
+    with pytest.raises(SourceAnswerError, match="dialogue_scope_invalid"):
+        task_search_admission(task, wrong, "telegram", task.created_at)

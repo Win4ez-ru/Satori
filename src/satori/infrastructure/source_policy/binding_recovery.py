@@ -29,6 +29,7 @@ from satori.infrastructure.persistence.erasure import (
     REQUIRED_REPAIR_OWNERS,
 )
 from satori.infrastructure.persistence.recovery import _schema_digest, _schema_rows
+from satori.infrastructure.source_policy import volume_identity
 from satori.infrastructure.source_policy.barrier import PolicyBarrier
 from satori.infrastructure.source_policy.ledger import InstallationBinding, InstallationPolicyLedger
 
@@ -97,7 +98,9 @@ def _no_sidecars(*databases: Path) -> None:
 def _read_database(path: Path) -> Iterator[sqlite3.Connection]:
     connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1.0)
     try:
-        connection.enable_load_extension(False)
+        # CPython can be built without the optional SQLite load-extension API.
+        if hasattr(connection, "enable_load_extension"):
+            connection.enable_load_extension(False)
         connection.execute("PRAGMA trusted_schema=OFF")
         connection.execute("PRAGMA query_only=ON")
         if connection.execute("PRAGMA journal_mode").fetchone() != ("delete",):
@@ -202,12 +205,14 @@ def _metadata(
 @dataclass(frozen=True, slots=True)
 class _Inspection:
     plan: DeviceBindingRecoveryPlan
-    binding: InstallationBinding
+    adopted: InstallationBinding
     descriptor_bytes: bytes
 
 
 @contextmanager
-def _inspect(ledger: InstallationPolicyLedger, canonical: Path) -> Iterator[_Inspection]:
+def _inspect(
+    ledger: InstallationPolicyLedger, canonical: Path, *, enroll_stable_volume: bool = False
+) -> Iterator[_Inspection]:
     """No normal-admission override, writes, migrations, providers or body queries."""
     canonical = _path(canonical)
     _path(ledger.directory)
@@ -219,10 +224,12 @@ def _inspect(ledger: InstallationPolicyLedger, canonical: Path) -> Iterator[_Ins
     lock, _opaque_lock = _file(ledger.lock_path, maximum=4096)
     main, _opaque_main = _file(canonical, maximum=MAX_CANONICAL_BYTES)
     binding = ledger.read_binding()
+    if binding.volume_uuid is not None:
+        _deny("binding_recovery_existing_stable_anchor")
     old_device = binding.database_inode[0]
     if (
         binding.lock_inode[0] != old_device
-        or old_device == floor.device
+        or (old_device == floor.device and not enroll_stable_volume)
         or floor.device != lock.device
         or floor.device != descriptor.device
         or floor.device != main.device
@@ -240,8 +247,16 @@ def _inspect(ledger: InstallationPolicyLedger, canonical: Path) -> Iterator[_Ins
             binding.floor_id,
             (floor.device, floor.inode),
             (lock.device, lock.inode),
+            volume_identity.volume_uuid(ledger.database_path, floor.device)
+            if enroll_stable_volume
+            else None,
         )
         plan = DeviceBindingRecoveryPlan(
+            format=(
+                "satori-stable-volume-enrollment-v2"
+                if enroll_stable_volume
+                else "satori-device-binding-adoption-v1"
+            ),
             policy_directory=str(ledger.directory),
             canonical_database=str(canonical),
             policy_directory_inode=floor_parent[1],
@@ -266,7 +281,7 @@ def _inspect(ledger: InstallationPolicyLedger, canonical: Path) -> Iterator[_Ins
         )
         plan = plan.model_copy(update={"review_sha256": plan.computed_digest()})
         _same_material(ledger, canonical, plan)
-        yield _Inspection(plan, binding, descriptor_bytes)
+        yield _Inspection(plan, adopted_binding, descriptor_bytes)
 
 
 def _same_material(
@@ -300,9 +315,11 @@ class LedgerDeviceBindingRecovery:
         self.ledger = ledger
         self.canonical = _path(canonical_database)
 
-    def preview(self) -> DeviceBindingRecoveryPlan:
+    def preview(self, *, enroll_stable_volume: bool = False) -> DeviceBindingRecoveryPlan:
         try:
-            with _inspect(self.ledger, self.canonical) as inspection:
+            with _inspect(
+                self.ledger, self.canonical, enroll_stable_volume=enroll_stable_volume
+            ) as inspection:
                 return inspection.plan
         except SourcePolicyError:
             raise
@@ -355,7 +372,14 @@ def adopt_under_ledger_owner(
     normal_valid = unchanged = updated = False
     new_descriptor_sha256 = expected.adopted_descriptor_sha256
     try:
-        with barrier.lease(exclusive=True), _inspect(ledger, canonical) as inspection:
+        with (
+            barrier.lease(exclusive=True),
+            _inspect(
+                ledger,
+                canonical,
+                enroll_stable_volume=expected.format == "satori-stable-volume-enrollment-v2",
+            ) as inspection,
+        ):
             if inspection.plan != expected:
                 _deny("binding_recovery_review_stale")
             if any(os.path.lexists(path) for path in (claim, backup, receipt_path)):
@@ -364,12 +388,7 @@ def adopt_under_ledger_owner(
                 metadata = os.fstat(parent)
                 if stat.S_IMODE(metadata.st_mode) != 0o700 or metadata.st_uid != os.getuid():
                     _deny("binding_recovery_directory_not_private")
-            adopted = InstallationBinding(
-                inspection.binding.installation_id,
-                inspection.binding.floor_id,
-                (expected.floor.device, expected.floor.inode),
-                (expected.lock.device, expected.lock.inode),
-            )
+            adopted = inspection.adopted
             new_descriptor_sha256 = hashlib.sha256(
                 ledger._binding_descriptor_bytes(adopted)
             ).hexdigest()
@@ -457,7 +476,7 @@ def adopt_under_ledger_owner(
         review_sha256=prefix,
         owner_uid=os.getuid(),
         status=status,
-        descriptor_devices_updated=updated,
+        descriptor_devices_updated=updated and expected.previous_device != expected.current_device,
         canonical_floor_lock_unchanged=unchanged,
         normal_binding_valid=normal_valid,
         backup_path=str(backup),

@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Literal, cast
 from uuid import uuid4
 
 import pytest
@@ -147,5 +147,71 @@ def test_one_plan_and_one_answer_attempt_then_context_is_retired() -> None:
         with pytest.raises(SourceAnswerError):
             await service.answer(snapshot)
         assert reasoner.plan_calls == reasoner.answer_calls == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("status", "detail", "expected", "verdict"),
+    [
+        ("partial", "peer_ambiguous", "несколько собеседников", "partial"),
+        ("partial", "peer_lookup_incomplete", "часть совпадений", "partial"),
+        ("partial", "peer_not_found", "@username", "partial"),
+        ("partial", "peer_unresolved", "@username", "partial"),
+        ("partial", "peer_history_incomplete", "неполной", "partial"),
+        ("unavailable", "not_connected_or_busy", "подключение Telegram", "unknown"),
+        ("error", "", "не завершил поиск", "unknown"),
+        ("searched", "", "за проверенный период", "no_match"),
+    ],
+)
+@pytest.mark.parametrize("match", ["peer", "peer_dialogue"])
+def test_empty_named_chat_reports_coverage_without_model(
+    status: Literal["partial", "unavailable", "error", "searched"],
+    detail: str,
+    expected: str,
+    verdict: str,
+    match: Literal["peer", "peer_dialogue"],
+) -> None:
+    async def scenario() -> None:
+        reasoner = PublicReasoner()
+        request = public_request().model_copy(update={"sources": ("telegram",)})
+        plan = SourceSearchPlan(
+            status="search",
+            telegram_query="Алексей",
+            telegram_match=match,
+            window_start=NOW - timedelta(days=30),
+            window_end=NOW,
+        )
+        reasoner.plan_value = plan
+        service = SourceAnswerService(
+            request=request,
+            reasoner=cast(CoreSourceAnswerReasoner, reasoner),
+            require_live=lambda: None,
+            clock=lambda: NOW,
+        )
+        await service.plan()
+        answer = await service.answer(
+            SourceTaskSnapshot(
+                request_id=request.request_id,
+                scope=request.scope,
+                plan_digest=plan.digest,
+                observed_at=NOW,
+                coverage=(
+                    SourceCoverage(
+                        source="telegram",
+                        status=status,
+                        detail=detail,
+                        query=plan.telegram_query,
+                        window_start=plan.window_start,
+                        window_end=plan.window_end,
+                    ),
+                ),
+            )
+        )
+        assert answer.verdict == verdict
+        assert expected in answer.text
+        assert not answer.citations
+        assert reasoner.answer_calls == 0
+        assert service._context is None
 
     asyncio.run(scenario())

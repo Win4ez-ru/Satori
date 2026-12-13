@@ -24,7 +24,10 @@
   "native_schema_commit": "bc9c263e2bfee06aaab41e82db51a103376030bc",
   "peer_candidates_max": 8,
   "peer_history_max_rows": 12,
-  "peer_history_incoming_only": true,
+  "peer_history_directions": {
+    "peer": "incoming_only",
+    "peer_dialogue": "peer_and_account"
+  },
   "peer_history_requires_older_row_for_complete_window": true,
   "related_max_anchors": 3,
   "related_max_messages_per_anchor": 5,
@@ -34,7 +37,8 @@
   "secret_protected_forwarded_ttl": "omitted",
   "sources": [
     "ordinary_private_text",
-    "ordinary_private_incoming_by_peer"
+    "ordinary_private_incoming_by_peer",
+    "ordinary_private_dialogue_by_peer"
   ],
   "text_max_bytes": 32768,
   "window_max_days": 30,

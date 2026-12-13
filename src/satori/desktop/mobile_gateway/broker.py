@@ -114,6 +114,8 @@ class Broker:
         self._flight: _Flight | None = None
         self._records: dict[str, _Intent] = {}
         self._cache: OrderedDict[str, dict[str, object]] = OrderedDict()
+        self._cache_guards: dict[str, Callable[[], None]] = {}
+        self._guarded_results: set[str] = set()
         self._rates: dict[str, deque[float]] = {}
         self._global_rate: deque[float] = deque()
         self._load()
@@ -204,7 +206,7 @@ class Broker:
             if intent is None:
                 raise GatewayFault("request_unknown", 404, ident)
             self._owner(intent, ctx)
-            if ident in self._cache:
+            if ident in self._cache or ident in self._guarded_results:
                 return self._receipt(intent)
             if self._flight is not None:
                 if self._flight.intent is intent:
@@ -234,6 +236,8 @@ class Broker:
                 flight.fault = "core_unavailable"
                 flight.event.set()
             self._cache.clear()
+            self._cache_guards.clear()
+            self._guarded_results.clear()
             self._flight = None
 
     def _admit(self, ctx: DeviceContext, capability: str) -> None:
@@ -270,6 +274,7 @@ class Broker:
             for ident, intent in self._records.items():
                 if intent.ctx.device_id == ctx.device_id:
                     self._cache.pop(ident, None)
+                    self._cache_guards.pop(ident, None)
             if isinstance(exc, GatewayFault):
                 raise GatewayFault(exc.code, exc.status) from None
             raise GatewayFault("unauthorized", 401) from None
@@ -290,13 +295,22 @@ class Broker:
     ) -> _Flight:
         ident = call_id or str(uuid4())
 
-        def validate_pending() -> None:
-            if self._flight is not flight or flight.callback_seen or flight.dispatched:
+        def validate_live() -> None:
+            if self._flight is not flight or flight.callback_seen:
                 raise GatewayFault("request_id_conflict", 409)
             self._authorize(ctx, self._read_caps.get(operation, "chat"))
             self._expire_lane()
             if flight.timed_out:
                 raise GatewayFault("deadline_exceeded", 504)
+
+        def live_guard() -> None:
+            with self._lock:
+                validate_live()
+
+        def validate_pending() -> None:
+            if flight.dispatched:
+                raise GatewayFault("request_id_conflict", 409)
+            validate_live()
 
         def preflight_guard() -> None:
             with self._lock:
@@ -318,6 +332,7 @@ class Broker:
             self._mono() + self._max_poll,
             guard,
             preflight_guard=preflight_guard,
+            live_guard=live_guard,
         )
         flight = _Flight(call, ctx, intent)
         self._flight = flight
@@ -378,6 +393,21 @@ class Broker:
             try:
                 if result.error_code is not None or result.data is None or not flight.dispatched:
                     raise GatewayFault(result.error_code or "operation_failed", 503)
+                if type(result.guarded_result) is not bool:
+                    raise GatewayFault("operation_failed", 503)
+                if result.guarded_result:
+                    if flight.intent is None:
+                        raise GatewayFault("operation_failed", 503)
+                    self._guarded_results.add(flight.intent.request_id)
+                    if not callable(result.result_guard):
+                        raise GatewayFault("source_grant_required", 403)
+                    self._check_result_guard(result.result_guard)
+                    if self._flight is not flight or self._closed:
+                        raise GatewayFault("core_unavailable", 503)
+                    self._authorize(flight.ctx, self._read_caps.get(call.operation, "chat"))
+                    self._expire_lane()
+                    if flight.timed_out:
+                        raise GatewayFault("deadline_exceeded", 504)
                 projected = (
                     _project_read(call.operation, result.data)
                     if flight.intent is None
@@ -398,9 +428,13 @@ class Broker:
                     self._persist()
                     if state in {"completed", "failed"}:
                         self._cache[flight.intent.request_id] = value
+                        if result.guarded_result:
+                            assert result.result_guard is not None
+                            self._cache_guards[flight.intent.request_id] = result.result_guard
                         self._cache.move_to_end(flight.intent.request_id)
                         while len(self._cache) > min(self._max_records, 32):
-                            self._cache.popitem(last=False)
+                            evicted, _ = self._cache.popitem(last=False)
+                            self._cache_guards.pop(evicted, None)
                 flight.data = value
             except Exception as exc:
                 flight.fault = (
@@ -411,7 +445,8 @@ class Broker:
                 if flight.intent is not None:
                     flight.intent.state = "unknown"
                     self._persist_quietly()
-            self._flight = None  # Only this exact, authorized terminal callback releases the lane.
+            if self._flight is flight:
+                self._flight = None  # Only the exact terminal callback releases its lane.
             flight.event.set()
 
     @staticmethod
@@ -455,10 +490,46 @@ class Broker:
             raise GatewayFault("operation_failed", 503)
         return value
 
+    def _check_result_guard(self, guard: Callable[[], None]) -> None:
+        """Call external source validation without holding the broker lock.
+
+        Callers hold exactly one acquisition of this lock and must revalidate their
+        flight/cache after return. A headless source may synchronously marshal to its
+        loop, which can itself be waiting to check another flight's live admission.
+        """
+        self._lock.release()
+        try:
+            guard()
+        finally:
+            self._lock.acquire()
+
     def _receipt(self, intent: _Intent) -> dict[str, object]:
         cached = self._cache.get(intent.request_id)
         if cached is not None:
-            return _snapshot(cached, _MAX_RESPONSE_BYTES)[0]
+            if intent.request_id not in self._guarded_results:
+                return _snapshot(cached, _MAX_RESPONSE_BYTES)[0]
+            guard = self._cache_guards.get(intent.request_id)
+            admitted = False
+            if guard is not None:
+                try:
+                    self._check_result_guard(guard)
+                except Exception:
+                    pass
+                else:
+                    admitted = True
+            # Validation can yield to a source loop. Recheck authority and the exact
+            # retained cache before exposing any source data after that yield.
+            self._authorize(intent.ctx, "chat")
+            if (
+                admitted
+                and self._cache.get(intent.request_id) is cached
+                and self._cache_guards.get(intent.request_id) is guard
+            ):
+                return _snapshot(cached, _MAX_RESPONSE_BYTES)[0]
+            self._cache.pop(intent.request_id, None)
+            self._cache_guards.pop(intent.request_id, None)
+            intent.state = "unknown"
+            self._persist_quietly()
         state = intent.state if intent.state in {"pending", "unknown"} else "unknown"
         value: dict[str, object] = {
             "requestID": intent.request_id,
@@ -506,6 +577,7 @@ class Broker:
         except Exception:
             self._storage_failed = True
             self._cache.clear()
+            self._cache_guards.clear()
             raise GatewayFault("operation_failed", 503) from None
 
     def _document(self, extra: _Intent | None = None) -> dict[str, object]:

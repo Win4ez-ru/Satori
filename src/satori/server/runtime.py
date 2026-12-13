@@ -10,15 +10,24 @@ import os
 import sqlite3
 import stat
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from alembic.script import ScriptDirectory
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from satori.application.assistant.calendar_admission import calendar_host_admission
 from satori.application.assistant.calendar_service import CalendarAssistantService
+from satori.application.assistant.read_service import (
+    AssistantReadRequest,
+    AssistantReadResult,
+    AssistantReadService,
+    CalendarReadBinding,
+)
+from satori.application.assistant.routing import AssistantReadRoute
+from satori.application.assistant.source_answer_contracts import SourceTaskRequest, SourceTaskScope
 from satori.config import Settings
 from satori.desktop.backend import DesktopBackend, DesktopProviders
 from satori.infrastructure.persistence.migrations import build_alembic_config
@@ -27,6 +36,7 @@ from satori.server.calendar_backend import (
     CalendarRuntimeBindings,
     execute_calendar_command,
 )
+from satori.server.provider_attestation import OpenAIProviderAttestation
 
 type HeadlessFailure = Literal[
     "unsafe_path",
@@ -73,16 +83,36 @@ class HeadlessError(Exception):
         super().__init__(code)
 
 
+class AssistantReadContext(BaseModel):
+    """Private host context; never accepted as source authority from an HTTP body."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    profile_id: UUID
+    device_id: str = Field(min_length=1, max_length=128)
+    capabilities: frozenset[str] = Field(max_length=32)
+    timezone: str
+    created_at: datetime
+    deadline_monotonic: float = Field(allow_inf_nan=False)
+
+
 class HeadlessCommand(BaseModel):
     """Private in-process interface; not an authenticated remote API."""
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
     operation: Literal[
-        "status", "sessions", "history", "send", "reconcile", "new_session", "calendar"
+        "status",
+        "sessions",
+        "history",
+        "send",
+        "reconcile",
+        "new_session",
+        "calendar",
+        "assistant_read",
     ]
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
     request_id: str | None = Field(default=None, min_length=1, max_length=128)
     text: str | None = Field(default=None, min_length=1, max_length=8000, repr=False)
+    read_context: AssistantReadContext | None = Field(default=None, repr=False)
     calendar: CalendarBackendCommand | None = Field(default=None, repr=False)
 
     @model_validator(mode="after")
@@ -92,6 +122,7 @@ class HeadlessCommand(BaseModel):
             "sessions": set(),
             "history": {"session_id"},
             "send": {"session_id", "request_id", "text"},
+            "assistant_read": {"session_id", "request_id", "text", "read_context"},
             "reconcile": {"session_id", "request_id"},
             "new_session": {"request_id"},
             "calendar": {"session_id", "request_id", "calendar"},
@@ -202,11 +233,20 @@ class HeadlessRuntime:
         providers: DesktopProviders | None = None,
         runtime_settings: Settings | None = None,
         calendar_bindings: CalendarRuntimeBindings | None = None,
+        calendar_read_binding: CalendarReadBinding | None = None,
+        mobile_calendar_only: bool = False,
+        provider_attestation: OpenAIProviderAttestation | None = None,
+        assistant_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._root = data_directory
         self._repository = repository_directory
         self._providers = providers
         self._runtime_settings = runtime_settings
+        self._provider_attestation = provider_attestation
+        self._calendar_read_binding = calendar_read_binding
+        self._mobile_calendar_only = mobile_calendar_only
+        self._assistant_clock = assistant_clock
+        self._assistant: AssistantReadService | None = None
         self._calendar_bindings = calendar_bindings
         self._calendar: CalendarAssistantService | None = None
         self._lease = _OwnerLease(data_directory)
@@ -250,12 +290,21 @@ class HeadlessRuntime:
                 self._repository,
                 providers=self._providers,
                 runtime_settings=self._runtime_settings,
+                provider_attestation=self._provider_attestation,
             )
             status = self._backend.open()
             if status["activated"] is not True:
                 raise HeadlessError("activation_required")
             if self._calendar_bindings is not None:
                 self._calendar = self._backend.build_calendar_assistant(self._calendar_bindings)
+            self._assistant = AssistantReadService(
+                clock=self._assistant_clock,
+                monotonic=self._loop.time,
+                route=self._route_read
+                if self._backend.settings.all_openai_enabled and not self._mobile_calendar_only
+                else None,
+                calendar=self._calendar_read_binding,
+            )
             self._lease.validate()
             self._state = "ready"
             return self.metadata()
@@ -269,6 +318,40 @@ class HeadlessRuntime:
             if isinstance(error, HeadlessError):
                 raise error from None
             raise HeadlessError("startup_rejected") from None
+
+    def operator_identity(self) -> tuple[UUID, UUID]:
+        """Read the identity from the running, leased, validated installation."""
+        self._check_loop()
+        if self._state != "ready" or self._backend is None:
+            raise HeadlessError("runtime_unavailable")
+        self._lease.validate()
+        identity = self._backend.status()["identity_id"]
+        if not isinstance(identity, str):
+            raise HeadlessError("activation_required")
+        return UUID(identity), uuid5(NAMESPACE_URL, str(self._root))
+
+    def operator_session(self, session_id: UUID, *, timezone: str) -> SourceTaskScope:
+        _, profile = self.operator_identity()
+        if self._active is not None and not self._active.done():
+            raise HeadlessError("busy")
+        assert self._backend is not None
+        return self._backend.assistant_read_scope(
+            str(session_id), profile_id=profile, timezone=timezone
+        )
+
+    def mobile_calendar_ready(self, device_id: str, capabilities: frozenset[str]) -> bool:
+        self._check_loop()
+        return (
+            self._state == "ready"
+            and self._assistant is not None
+            and self._assistant.has_calendar(device_id, capabilities)
+        )
+
+    def set_calendar_read(self, binding: CalendarReadBinding | None) -> None:
+        self._check_loop()
+        if self._state != "ready" or self._assistant is None:
+            raise HeadlessError("runtime_unavailable")
+        self._assistant.replace_calendar(binding)
 
     def metadata(self) -> dict[str, object]:
         """Safe diagnostics omit identity, sessions, paths and conversation data."""
@@ -307,7 +390,12 @@ class HeadlessRuntime:
         self._background_processing = "partial" if self._background_failures else "complete"
 
     async def execute(
-        self, command: HeadlessCommand, *, dispatch_guard: Callable[[], None] | None = None
+        self,
+        command: HeadlessCommand,
+        *,
+        dispatch_guard: Callable[[], None] | None = None,
+        live_guard: Callable[[], None] | None = None,
+        result_guard: Callable[[], None] | None = None,
     ) -> dict[str, object]:
         self._check_loop()
         if self._state != "ready":
@@ -316,6 +404,10 @@ class HeadlessRuntime:
             raise HeadlessError("invalid_command")
         if dispatch_guard is not None and not callable(dispatch_guard):
             raise HeadlessError("invalid_command")
+        if command.operation == "assistant_read" and (
+            dispatch_guard is None or live_guard is None or result_guard is None
+        ):
+            raise HeadlessError("invalid_command")
         if command.operation == "new_session" and dispatch_guard is None:
             # Only a host with a durable pre-dispatch request journal may create
             # mobile sessions. Trusted stdio alone supplies no such acknowledgement.
@@ -323,7 +415,9 @@ class HeadlessRuntime:
         if self._active is not None and not self._active.done():
             raise HeadlessError("busy")
         self._lease.validate()
-        self._active = asyncio.create_task(self._execute(command, dispatch_guard))
+        self._active = asyncio.create_task(
+            self._execute(command, dispatch_guard, live_guard, result_guard)
+        )
         self._active.add_done_callback(self._consume_failure)
         return await asyncio.shield(self._active)
 
@@ -333,13 +427,21 @@ class HeadlessRuntime:
             task.exception()
 
     async def _execute(
-        self, command: HeadlessCommand, dispatch_guard: Callable[[], None] | None
+        self,
+        command: HeadlessCommand,
+        dispatch_guard: Callable[[], None] | None,
+        live_guard: Callable[[], None] | None,
+        result_guard: Callable[[], None] | None,
     ) -> dict[str, object]:
         assert self._backend is not None
         try:
             # The mobile admission may have been revoked while this task was queued.
             # Revalidate in the owned lane immediately before the backend operation.
-            if dispatch_guard is not None and command.operation not in {"send", "new_session"}:
+            if dispatch_guard is not None and command.operation not in {
+                "send",
+                "new_session",
+                "assistant_read",
+            }:
                 dispatch_guard()
             match command.operation:
                 case "status":
@@ -358,6 +460,13 @@ class HeadlessRuntime:
                         command.request_id,
                         command.session_id,
                         dispatch_guard=dispatch_guard,
+                    )
+                case "assistant_read":
+                    assert dispatch_guard is not None
+                    assert live_guard is not None
+                    assert result_guard is not None
+                    return await self._execute_read(
+                        command, dispatch_guard, live_guard, result_guard
                     )
                 case "reconcile":
                     assert command.session_id is not None
@@ -386,6 +495,91 @@ class HeadlessRuntime:
         except Exception:
             raise HeadlessError("command_failed") from None
 
+    async def _route_read(
+        self, request: SourceTaskRequest, require_live: Callable[[], None]
+    ) -> AssistantReadRoute:
+        assert self._backend is not None
+        service = self._backend.build_source_answer(
+            request=request, require_live=require_live, clock=self._assistant_clock
+        )
+        return await service.route()
+
+    async def _execute_read(
+        self,
+        command: HeadlessCommand,
+        dispatch: Callable[[], None],
+        live: Callable[[], None],
+        result_live: Callable[[], None],
+    ) -> dict[str, object]:
+        assert self._backend is not None
+        assert self._assistant is not None
+        assert command.session_id is not None
+        assert command.request_id is not None
+        assert command.text is not None
+        assert command.read_context is not None
+        context = command.read_context
+        backend, session_id = self._backend, command.session_id
+        live()
+        self._lease.validate()
+        scope = backend.assistant_read_scope(
+            session_id, profile_id=context.profile_id, timezone=context.timezone
+        )
+        request = SourceTaskRequest(
+            request_id=UUID(command.request_id),
+            scope=scope,
+            user_text=command.text,
+            sources=("mail", "telegram", "calls"),
+            created_at=context.created_at,
+            expires_at=context.created_at + timedelta(seconds=120),
+        )
+
+        def require_scope() -> None:
+            if self._state != "ready":
+                raise HeadlessError("runtime_unavailable")
+            self._lease.validate()
+            current = backend.assistant_read_scope(
+                session_id, profile_id=context.profile_id, timezone=context.timezone
+            )
+            if current.model_copy(update={"generation": scope.generation}) != scope:
+                raise HeadlessError("invalid_command")
+
+        def require() -> None:
+            live()
+            require_scope()
+
+        def require_result() -> None:
+            result_live()
+            require_scope()
+
+        read_admitted = False
+
+        def admit_read() -> None:
+            nonlocal read_admitted
+            dispatch()
+            read_admitted = True
+
+        with calendar_host_admission(require):
+            result = await self._assistant.execute(
+                AssistantReadRequest(
+                    request,
+                    context.device_id,
+                    context.deadline_monotonic,
+                    capabilities=context.capabilities,
+                ),
+                require_live=require,
+                admit_read=admit_read,
+                require_result_live=require_result,
+            )
+        if result.kind == "conversation" and self._mobile_calendar_only:
+            result = AssistantReadResult("unavailable")
+        if result.kind == "conversation":
+            return await backend.send_for_session(
+                command.text, command.request_id, command.session_id, dispatch_guard=dispatch
+            )
+        if result.kind != "calendar" and not read_admitted:
+            dispatch()
+        return {"assistant_read": result}
+
     async def close(self) -> dict[str, object]:
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
@@ -405,6 +599,8 @@ class HeadlessRuntime:
 
     async def _drain(self) -> dict[str, object]:
         try:
+            if self._assistant is not None:
+                self._assistant.close()
             if self._active is not None:
                 await asyncio.gather(self._active, return_exceptions=True)
             if self._backend is not None:

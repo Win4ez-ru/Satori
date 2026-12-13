@@ -30,7 +30,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from satori.desktop.meeting_watch_ui import MeetingWatchControls
 from satori.desktop.source_status import SourceStatus
+from satori.desktop.telegram_alias_ui import TelegramAliasesPanel
 from satori.desktop.telegram_contracts import (
     TelegramChat,
     TelegramPage,
@@ -589,6 +591,10 @@ class NativeTelegramPanel(QWidget):
         self.search_result.setAccessibleName("Временный результат поиска по странице Telegram")
         self.search_result.hide()
         content_layout.addWidget(self.search_result)
+        self.alias_panel = TelegramAliasesPanel(self.controller)
+        content_layout.addWidget(self.alias_panel)
+        self.meeting_watch_controls = MeetingWatchControls(self.controller, self.content)
+        content_layout.addWidget(self.meeting_watch_controls)
         self.body_layout = QVBoxLayout()
         self.body_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         content_layout.addLayout(self.body_layout)
@@ -880,6 +886,7 @@ class NativeTelegramPanel(QWidget):
     def _render(self) -> None:
         state = self.controller.state
         foreground = self._foreground() and self.controller.visible
+        self.alias_panel.refresh(foreground)
         self.details_text.setText(
             self._read_only_details.replace(
                 "Отправки нет.",

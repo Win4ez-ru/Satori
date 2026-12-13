@@ -259,12 +259,22 @@ def test_timeout_reconcile_and_restart_do_not_duplicate_send(tmp_path: Path) -> 
         await runtime.start()
         bridge = HeadlessMobileBridge(runtime, lambda: SCOPE, timezone="Europe/Moscow")
         store = PrivateStore(tmp_path.resolve() / "gateway")
-        owner = broker(bridge, store, max_poll=0.02)
+        tick = [asyncio.get_running_loop().time()]
+        owner = Broker(
+            store,
+            bridge,
+            lambda _: None,
+            lambda: SCOPE,
+            wait_seconds=0,
+            max_poll=120,
+            monotonic=lambda: tick[0],
+        )
         ident = str(uuid4())
         payload = {"sessionID": first, "text": "Synthetic text."}
         owner.submit(context(), "chat", payload, ident)
-        await asyncio.wait_for(provider.entered.wait(), 5)
-        await asyncio.sleep(0.03)
+        await asyncio.wait_for(provider.entered.wait(), 15)
+        # Expire only after actual admission: canonical-scope preflight is no latency gate.
+        tick[0] += 121
         assert owner.reconcile(context(), ident)["state"] == "unknown"
         assert owner.submit(context(), "chat", payload, ident)["state"] == "unknown"
         provider.release.set()
@@ -352,7 +362,13 @@ def test_task_requests_never_reach_canonical_or_model(tmp_path: Path, text: str)
         result = owner.reconcile(context(), ident)
         assert result["kind"] == "assistant"
         assert isinstance(result["card"], dict)
-        assert result["card"]["status"] == "permission_required"
+        clarifies = text in {
+            "Есть ли у меня сегодня свободное время завтра?",
+            "напомни завтра вечером",
+            "отмени напоминание",
+        }
+        assert result["card"]["type"] == ("clarification" if clarifies else "connection_required")
+        assert result["card"]["status"] == ("completed" if clarifies else "permission_required")
         assert result["text"] == ""
         assert result["interactionID"] is None
         assert not (await runtime.execute(HeadlessCommand(operation="history", session_id=first)))[

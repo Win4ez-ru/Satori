@@ -1,7 +1,11 @@
 """Bounded mobile views over owner receipts, without GUI or source access."""
 
 from collections.abc import Mapping
-from typing import cast
+from datetime import UTC, timedelta
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from satori.application.assistant.read_service import AssistantReadResult
 
 from satori.desktop.mobile_gateway.contracts import BridgeCall, GatewayFault
 from satori.desktop.mobile_gateway.wire import (
@@ -46,7 +50,11 @@ def project(call: BridgeCall, receipt: Mapping[str, object]) -> dict[str, object
                 "profileID": call.scope.profile_id,
                 "sessionID": None,
                 "sourceStatuses": [
-                    {"id": source, "connection": "disconnected", "capabilities": []}
+                    {"id": source, "connection": "connected", "capabilities": ["read"]}
+                    if source == "calendar"
+                    and receipt.get("calendar_ready") is True
+                    and "source.calendar" in call.capabilities
+                    else {"id": source, "connection": "disconnected", "capabilities": []}
                     for source in ("calendar", "gmail", "telegram")
                 ],
             }
@@ -130,5 +138,124 @@ def project(call: BridgeCall, receipt: Mapping[str, object]) -> dict[str, object
             if state == "completed"
             else None,
             "card": None,
+        }
+    ).model_dump()
+
+
+def _meeting_preview(result: "AssistantReadResult") -> dict[str, object] | None:
+    from satori.application.assistant.dialogue_tools import occurrence_interval
+    from satori.application.assistant.schedule_contracts import local_instant
+
+    check, answer = result.meeting, result.answer
+    if not check or not answer or not check.change or check.change.status != "confirmed":
+        return None
+    if not check.start or check.disputed or answer.proposal.day != check.day:
+        return None
+    try:
+        start = local_instant(check.day, check.start, check.timezone)
+    except ValueError:
+        return None
+    start = start.astimezone(UTC)
+    minutes = check.change.duration_minutes
+    end = start + timedelta(minutes=minutes) if minutes else None
+    window = answer.receipt.read_window
+    overlap = None
+    availability = "unavailable"
+    if (
+        answer.answer_kind == "agenda"
+        and answer.receipt.status in {"ok", "empty"}
+        and window.starts_at <= start < window.ends_at
+        and start > answer.receipt.received_at
+    ):
+        if end is None:
+            availability = "duration_needed"
+        elif end <= window.ends_at:
+            availability = "free"
+            for event in answer.agenda:
+                interval = occurrence_interval(event)
+                left, right = max(interval.starts_at, start), min(interval.ends_at, end)
+                if event.status != "cancelled" and left < right:
+                    availability = "conflict"
+                    overlap = {
+                        "title": event.title or "(без названия)",
+                        "start": left.isoformat(),
+                        "end": right.isoformat(),
+                    }
+                    break
+    return {
+        "title": check.change.topic.capitalize() or "Встреча",
+        "peer": check.peer_label,
+        "start": start.isoformat(),
+        "end": end.isoformat() if end else None,
+        "timezone": check.timezone,
+        "availability": availability,
+        "overlap": overlap,
+        "canAdd": availability == "free" and result.offer_creation,
+    }
+
+
+def project_assistant(call: BridgeCall, result: "AssistantReadResult") -> dict[str, object]:
+    """Return source text only in the existing transient card wire surface."""
+    answer = result.answer
+    card: dict[str, object]
+    if result.kind == "meeting_action" and result.action is not None:
+        card = {
+            "type": "calendar",
+            "title": "Запись встречи в календарь",
+            "body": result.action.body,
+            "source": "telegram+calendar",
+            "observedAt": None,
+            "expiresAt": None,
+            "status": result.action.status,
+            "calendarWriteConfirmed": result.action.status == "completed",
+        }
+    elif result.kind == "calendar" and answer is not None:
+        from satori.application.assistant.read_rendering import calendar_read_text
+
+        receipt = answer.receipt
+        body, presentation_partial = calendar_read_text(answer)
+        if result.meeting is not None:
+            from satori.application.assistant.meeting_calendar import meeting_calendar_summary
+
+            body = meeting_calendar_summary(
+                answer, result.meeting, mobile_create=result.offer_creation
+            )
+        card = {
+            "type": "calendar",
+            "title": "Встреча из Telegram" if result.meeting else "События в выбранных календарях",
+            "body": body,
+            "meeting": _meeting_preview(result),
+            "source": "telegram+calendar" if result.meeting else receipt.source_kind,
+            "observedAt": receipt.observed_at.isoformat() if receipt.observed_at else None,
+            "expiresAt": receipt.fresh_until.isoformat() if receipt.fresh_until else None,
+            "status": "partial"
+            if receipt.status == "partial" or (presentation_partial and not result.meeting)
+            else "empty"
+            if receipt.status == "empty"
+            else "completed",
+        }
+    else:
+        card = {
+            "type": "clarification" if result.kind == "clarification" else "connection_required",
+            "title": "Нужно уточнение" if result.kind == "clarification" else "Источник недоступен",
+            "body": result.clarification
+            or (
+                "Занятость проверить не удалось. Источник недоступен. "
+                "Отсутствие событий не установлено."
+            ),
+            "source": None,
+            "observedAt": None,
+            "expiresAt": None,
+            "status": "completed" if result.kind == "clarification" else "permission_required",
+        }
+    return ChatData.model_validate(
+        {
+            "requestID": call.request_id,
+            "state": "completed",
+            "kind": "assistant",
+            "sessionID": call.payload.get("sessionID"),
+            "text": "",
+            "interactionID": None,
+            "card": card,
         }
     ).model_dump()
