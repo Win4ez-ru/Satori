@@ -413,6 +413,29 @@ def test_telegram_task_uses_same_client_and_can_read_week_old_direct_or_reply_te
     assert "message_id" not in result.model_dump_json()
 
 
+def test_global_results_group_by_source_chat_even_with_identical_titles(tmp_path: Path) -> None:
+    engine, native, principal, events = task_engine(tmp_path)
+    native.protected = False
+    native.rows = []
+    for identifier, chat, label in [(503, 42, "one"), (502, 43, "two"), (501, 42, "three")]:
+        row = message()
+        row.update(
+            id=identifier, chat_id=chat, sender_id={"@type": "messageSenderUser", "user_id": chat}
+        )
+        row["content"]["text"]["text"] = label
+        native.rows.append(row)
+    native.peer_titles = {42: "Same Name", 43: "Same Name"}
+    request, plan = task(principal)
+    task_command(engine, request, plan)
+    snapshot = SourceTaskSnapshot.model_validate_json(json.dumps(events[-1]["snapshot"]))
+    assert {item.title for item in snapshot.items} == {"Same Name"}
+    assert {item.text: item.telegram_chat_index for item in snapshot.items} == {
+        "one": 1,
+        "two": 2,
+        "three": 1,
+    }
+
+
 @pytest.mark.parametrize("kind", ["protected", "forward", "older"])
 def test_telegram_task_omits_private_ineligible_content_without_related_read(
     tmp_path: Path, kind: str
@@ -457,12 +480,14 @@ def test_telegram_search_native_function_requires_task_guard_immediately_before_
     assert native.calls == []
 
 
-def peer_plan(plan: SourceSearchPlan, query: str = "Алексей") -> SourceSearchPlan:
+def peer_plan(
+    plan: SourceSearchPlan, query: str = "Алексей", *, dialogue: bool = False
+) -> SourceSearchPlan:
     return SourceSearchPlan.model_validate(
         {
             **plan.model_dump(),
             "telegram_query": query,
-            "telegram_match": "peer",
+            "telegram_match": "peer_dialogue" if dialogue else "peer",
             "window_start": NOW - timedelta(hours=2),
         }
     )
@@ -480,6 +505,11 @@ def peer_message(
         content={"@type": "messageText", "text": {"text": text, "entities": []}},
     )
     return row
+
+
+def agreement_request(request: SourceTaskRequest, name: str) -> SourceTaskRequest:
+    question = f"Посмотри в Телеграме, о чём мы договорились. Собеседник: {name}."  # noqa: RUF001
+    return request.model_copy(update={"user_text": question})
 
 
 @pytest.mark.parametrize("query", ["Алексей", "Алексей Вымышленный", "@public_alexey"])
@@ -515,6 +545,139 @@ def test_telegram_peer_task_reads_only_incoming_in_exact_window(tmp_path: Path, 
     assert engine.native is native
     assert engine.selected_chat is None
     assert engine.page_id is None
+
+
+@pytest.mark.parametrize("reply", ["Да, буду", "Отмена, не смогу"])
+def test_telegram_peer_dialogue_returns_both_sides_with_senders(tmp_path: Path, reply: str) -> None:
+    TaskNative.protected = False
+    engine, native, principal, events = task_engine(tmp_path)
+    request, base = task(principal)
+    request = agreement_request(request, "@alexey")
+    plan = peer_plan(base, "@alexey", dialogue=True)
+    native.peer_ids = (42,)
+    native.peer_titles = {42: "Алексей Вымышленный"}
+    native.peer_handles = {42: ("alexey",)}
+    native.peer_rows = [
+        peer_message(103, NOW - timedelta(minutes=1), outgoing=True, text=reply),
+        peer_message(102, plan.window_start, text="Встречаемся в пятницу?"),
+        peer_message(101, plan.window_start - timedelta(seconds=1)),
+    ]
+
+    native.peer_rows[0]["reply_to"] = {
+        "@type": "messageReplyToMessage",
+        "chat_id": 42,
+        "message_id": 102,
+    }
+    task_command(engine, request, plan)
+
+    result = SourceTaskSnapshot.model_validate_json(json.dumps(events[-1]["snapshot"]))
+    assert [(item.sender, item.text) for item in result.items] == [
+        ("Ты", reply),
+        ("Алексей Вымышленный", "Встречаемся в пятницу?"),
+    ]
+    assert [item.telegram_outgoing for item in result.items] == [True, False]
+    assert result.items[0].telegram_reply_to_ref == result.items[1].source_ref
+    assert result.coverage[0].detail == "peer_dialogue"
+    assert result.coverage[0].status == "searched"
+    assert [call["@type"] for call in native.calls].count("getChatHistory") == 1
+    assert engine.selected_chat is None
+
+
+def test_agreement_for_today_can_find_yesterdays_messages_in_one_page(tmp_path: Path) -> None:
+    from satori.application.assistant.source_search_anchor import (
+        SourceAnchorProjection,
+        plan_named_incoming_contact,
+    )
+
+    engine, native, principal, events = task_engine(tmp_path)
+    request, _ = task(principal)
+    question = "Посмотри в Telegram, о чём мы с @public_peer договорились на сегодня?"  # noqa: RUF001
+    request = request.model_copy(update={"sources": ("telegram",), "user_text": question})
+    projection = SourceAnchorProjection(ref="owner", kind="current_request", text=question)
+    plan = plan_named_incoming_contact(request, (projection,))
+    assert plan is not None
+    assert plan.telegram_match == "peer_dialogue"
+    native.peer_ids = (42,)
+    native.peer_titles = {42: "Тестовый контакт"}
+    native.peer_handles = {42: ("public_peer",)}
+    yesterday = NOW - timedelta(days=1)
+    native.peer_rows = [
+        peer_message(103, yesterday, outgoing=True, text="Подтверждаю"),
+        peer_message(102, yesterday - timedelta(minutes=1), text="Завтра в 18:00?"),
+        peer_message(101, NOW - timedelta(days=31), text="Outside permitted window"),
+    ]
+    task_command(engine, request, plan)
+    snapshot = SourceTaskSnapshot.model_validate_json(json.dumps(events[-1]["snapshot"]))
+    assert [(item.sender, item.text) for item in snapshot.items] == [
+        ("Ты", "Подтверждаю"),
+        ("Тестовый контакт", "Завтра в 18:00?"),
+    ]
+    assert plan.window_start == NOW - timedelta(days=30)
+    assert plan.window_end == NOW
+    assert [c["@type"] for c in native.calls].count("getChatHistory") == 1
+
+
+def test_recent_contiguous_peer_dialogue_is_distinct_from_a_gap_in_the_page(tmp_path: Path) -> None:
+    TaskNative.protected = False
+    engine, native, principal, events = task_engine(tmp_path)
+    request, base = task(principal)
+    request = agreement_request(request, "@alexey")
+    plan = peer_plan(base, "@alexey", dialogue=True)
+    native.peer_ids = (42,)
+    native.peer_titles = {42: "PUBLIC Peer"}
+    native.peer_handles = {42: ("alexey",)}
+    native.peer_rows = [
+        peer_message(103, NOW - timedelta(minutes=1), outgoing=True, text="Да"),
+        peer_message(102, NOW - timedelta(minutes=2), text="Давай в пятницу в 19:00?"),
+    ]
+    task_command(engine, request, plan)
+    result = SourceTaskSnapshot.model_validate_json(json.dumps(events[-1]["snapshot"]))
+    assert result.coverage[0].status == "partial"
+    assert result.coverage[0].more
+    assert result.coverage[0].detail == "peer_dialogue_recent"
+
+
+def test_telegram_dialogue_excludes_unverified_sender_and_direction(tmp_path: Path) -> None:
+    TaskNative.protected = False
+    engine, native, principal, events = task_engine(tmp_path)
+    request, base = task(principal)
+    request = agreement_request(request, "@alexey")
+    plan = peer_plan(base, "@alexey", dialogue=True)
+    native.peer_ids = (42,)
+    native.peer_handles = {42: ("alexey",)}
+    claimed_outgoing = peer_message(103, NOW - timedelta(minutes=1))
+    claimed_outgoing["is_outgoing"] = True
+    wrong_sender = peer_message(102, NOW - timedelta(minutes=2), outgoing=True)
+    wrong_sender["sender_id"]["user_id"] = 99
+    native.peer_rows = [claimed_outgoing, wrong_sender]
+
+    task_command(engine, request, plan)
+
+    result = SourceTaskSnapshot.model_validate_json(json.dumps(events[-1]["snapshot"]))
+    assert not result.items
+    assert result.coverage[0].detail == "peer_dialogue_incomplete"
+    assert result.coverage[0].status == "partial"
+
+
+def test_telegram_exact_full_name_from_partial_dialogue_lookup_never_opens_history(
+    tmp_path: Path,
+) -> None:
+    TaskNative.protected = False
+    engine, native, principal, events = task_engine(tmp_path)
+    request, base = task(principal)
+    name = "Алексей Вымышленный"
+    request = agreement_request(request, name)
+    plan = peer_plan(base, name, dialogue=True)
+    native.peer_ids = (42,)
+    native.peer_titles = {42: name}
+    native.peer_total = 9
+
+    task_command(engine, request, plan)
+
+    result = SourceTaskSnapshot.model_validate_json(json.dumps(events[-1]["snapshot"]))
+    assert not result.items
+    assert result.coverage[0].detail == "peer_lookup_incomplete"
+    assert [call["@type"] for call in native.calls] == ["searchChatsOnServer"]
 
 
 @pytest.mark.parametrize(

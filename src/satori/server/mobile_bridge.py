@@ -5,19 +5,23 @@ import threading
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 from zoneinfo import ZoneInfo
 
-from satori.application.assistant.intents import parse_assistant_intent
+from satori.application.assistant.read_service import AssistantReadResult
 from satori.desktop.mobile_gateway.contracts import (
     BridgeCall,
     BridgeResult,
     GatewayFault,
     ScopeBinding,
 )
-from satori.desktop.mobile_gateway.wire import ChatData
-from satori.server.mobile_projection import identifier, project
-from satori.server.runtime import HeadlessCommand, HeadlessError, HeadlessRuntime
+from satori.server.mobile_projection import identifier, project, project_assistant
+from satori.server.runtime import (
+    AssistantReadContext,
+    HeadlessCommand,
+    HeadlessError,
+    HeadlessRuntime,
+)
 
 
 class HeadlessMobileBridge:
@@ -56,14 +60,20 @@ class HeadlessMobileBridge:
                 raise GatewayFault("invalid_request")
             self._reserved = True
         try:
-            self._loop.call_soon_threadsafe(self._schedule, call, complete)
-        except RuntimeError:
+            submitted_at = self._clock() if call.operation == "chat" else None
+            self._loop.call_soon_threadsafe(self._schedule, call, complete, submitted_at)
+        except Exception:
             with self._lock:
                 self._reserved = False
             raise GatewayFault("core_unavailable", 503) from None
 
-    def _schedule(self, call: BridgeCall, complete: Callable[[BridgeResult], None]) -> None:
-        task = self._loop.create_task(self._run(call, complete))
+    def _schedule(
+        self,
+        call: BridgeCall,
+        complete: Callable[[BridgeResult], None],
+        submitted_at: datetime | None,
+    ) -> None:
+        task = self._loop.create_task(self._run(call, complete, submitted_at))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
@@ -77,18 +87,75 @@ class HeadlessMobileBridge:
             raise GatewayFault("deadline_exceeded", 408)
         call.dispatch_guard()
 
-    async def _run(self, call: BridgeCall, complete: Callable[[BridgeResult], None]) -> None:
+    def _live(self, call: BridgeCall) -> None:
+        self._result_live(call)
+        if call.live_guard is None:
+            raise GatewayFault("source_grant_required", 403)
+        call.live_guard()
+
+    def _result_live(self, call: BridgeCall) -> None:
+        with self._lock:
+            if self._closed:
+                raise GatewayFault("core_unavailable", 503)
+        if self._scope() != call.scope:
+            raise GatewayFault("profile_changed", 403)
+        if self._loop.time() >= call.deadline_monotonic:
+            raise GatewayFault("deadline_exceeded", 408)
+
+    def _result_guard(self, validate: Callable[[], None]) -> Callable[[], None]:
+        def guard() -> None:
+            try:
+                current = asyncio.get_running_loop()
+            except RuntimeError:
+                current = None
+            if current is self._loop:
+                validate()
+                return
+
+            async def on_owner() -> None:
+                validate()
+
+            if self._loop.is_closed() or not self._loop.is_running():
+                raise GatewayFault("core_unavailable", 503)
+            pending = asyncio.run_coroutine_threadsafe(on_owner(), self._loop)
+            try:
+                pending.result(timeout=5)
+            except BaseException:
+                pending.cancel()
+                raise GatewayFault("source_grant_required", 403) from None
+
+        return guard
+
+    async def _run(
+        self,
+        call: BridgeCall,
+        complete: Callable[[BridgeResult], None],
+        submitted_at: datetime | None,
+    ) -> None:
         data: dict[str, object] | None = None
         error: str | None = None
+        result_guard: Callable[[], None] | None = None
+        guarded_result = False
         try:
-            command = self._command(call)
-            if command is None:
-                self._guard(call)
-                data = self._unavailable(call)
+            command = self._command(call, submitted_at=submitted_at)
+            receipt = await self._runtime.execute(
+                command,
+                dispatch_guard=lambda: self._guard(call),
+                live_guard=lambda: self._live(call),
+                result_guard=lambda: self._result_live(call),
+            )
+            assistant = receipt.get("assistant_read")
+            if isinstance(assistant, AssistantReadResult):
+                data = project_assistant(call, assistant)
+                if assistant.kind == "calendar" or assistant.require_result is not None:
+                    guarded_result = True
+                    if assistant.require_result is not None:
+                        result_guard = self._result_guard(assistant.require_result)
             else:
-                receipt = await self._runtime.execute(
-                    command, dispatch_guard=lambda: self._guard(call)
-                )
+                if call.operation == "status":
+                    receipt["calendar_ready"] = self._runtime.mobile_calendar_ready(
+                        call.device_id, call.capabilities
+                    )
                 data = project(call, receipt)
         except GatewayFault as fault:
             error = fault.code
@@ -103,11 +170,20 @@ class HeadlessMobileBridge:
             with suppress(Exception):
                 complete(
                     BridgeResult(
-                        call.call_id, call.request_id, call.scope, call.device_id, data, error
+                        call.call_id,
+                        call.request_id,
+                        call.scope,
+                        call.device_id,
+                        data,
+                        error,
+                        result_guard=result_guard,
+                        guarded_result=guarded_result,
                     )
                 )
 
-    def _command(self, call: BridgeCall) -> HeadlessCommand | None:
+    def _command(
+        self, call: BridgeCall, *, submitted_at: datetime | None = None
+    ) -> HeadlessCommand:
         operation = call.operation
         if operation in {"status", "sessions"}:
             if call.payload or call.request_id is not None:
@@ -143,44 +219,28 @@ class HeadlessMobileBridge:
         if type(text) is not str or not text.strip() or len(text) > 8000 or "\x00" in text:
             raise GatewayFault("invalid_request")
         session = identifier(call.payload["sessionID"])
-        now = self._clock()
+        now = submitted_at if submitted_at is not None else self._clock()
         if now.tzinfo is None or now.utcoffset() != UTC.utcoffset(now):
             raise GatewayFault("operation_failed", 503)
-        intent = parse_assistant_intent(
-            text, now=now, timezone=self._timezone, request_id=UUID(request_id)
-        )
-        if intent is not None:
-            return None
+        try:
+            profile_id = UUID(call.scope.profile_id)
+        except ValueError:
+            # Opaque legacy profile labels can route conversation; they grant no source scope.
+            profile_id = uuid5(NAMESPACE_URL, call.scope.profile_id)
         return HeadlessCommand(
-            operation="send", session_id=session, request_id=request_id, text=text
+            operation="assistant_read",
+            session_id=session,
+            request_id=request_id,
+            text=text,
+            read_context=AssistantReadContext(
+                profile_id=profile_id,
+                device_id=call.device_id,
+                capabilities=call.capabilities,
+                timezone=self._timezone,
+                created_at=now,
+                deadline_monotonic=call.deadline_monotonic,
+            ),
         )
-
-    def _unavailable(self, call: BridgeCall) -> dict[str, object]:
-        # All recognized task routes are separate from canonical conversation. This
-        # slice has no source/reminder owner and never pretends the Mac is available.
-        return ChatData.model_validate(
-            {
-                "requestID": call.request_id,
-                "state": "completed",
-                "kind": "assistant",
-                "sessionID": call.payload.get("sessionID"),
-                "text": "",
-                "interactionID": None,
-                "card": {
-                    "type": "connection_required",
-                    "title": "Источник или действие пока недоступны",
-                    "body": (
-                        "Этот серверный режим пока поддерживает разговор. "
-                        "Подключение источников и действий выполняется отдельно; "
-                        "данные не запрашивались."
-                    ),
-                    "source": None,
-                    "observedAt": None,
-                    "expiresAt": None,
-                    "status": "permission_required",
-                },
-            }
-        ).model_dump()
 
     async def close(self) -> None:
         """Stop admission and wait for dispatched owner work; never cancel it."""

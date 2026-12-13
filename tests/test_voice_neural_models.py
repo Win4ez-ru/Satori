@@ -17,6 +17,7 @@ from urllib.request import Request
 import pytest
 
 from satori.desktop.voice import models, neural_models
+from tests.voice_model_checks import assert_destination_unchanged
 
 
 class FakeResponse(io.BytesIO):
@@ -234,8 +235,15 @@ def test_existing_destination_is_preserved_without_downloading(
     before = destination.lstat()
     with pytest.raises(models.VoiceModelError, match="model_destination_exists"):
         neural_models.setup_model_directory(destination)
-    assert destination.lstat() == before
+    assert_destination_unchanged(destination, before)
     assert opener.requests == []
+    if kind == "directory":
+        assert list(destination.iterdir()) == [destination / "keep.txt"]
+        assert (destination / "keep.txt").read_bytes() == b"private unrelated data"
+    elif kind == "file":
+        assert destination.read_bytes() == b"private unrelated data"
+    else:
+        assert destination.readlink() == tmp_path / "missing"
     assert list(tmp_path.iterdir()) == [destination]
 
 

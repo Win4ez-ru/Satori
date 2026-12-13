@@ -411,6 +411,7 @@ class SQLAlchemyEpisodicMemoryRepository:
         scope: MemoryScope,
         interaction_id: str | None = None,
         include_archived: bool = False,
+        recent_limit: int | None = None,
     ) -> tuple[EpisodicMemory, ...]:
         if not isinstance(scope, MemoryScope):
             raise ValueError("memory_scope_required")
@@ -419,6 +420,15 @@ class SQLAlchemyEpisodicMemoryRepository:
         )
         if interaction_id is not None:
             query = query.where(EpisodicMemoryRow.source_interaction_id == interaction_id)
+        if recent_limit is not None:
+            if recent_limit < 1:
+                raise ValueError("recent memory limit must be positive")
+            newest = self._session.scalars(
+                query.order_by(
+                    EpisodicMemoryRow.occurred_at.desc(), EpisodicMemoryRow.memory_id.desc()
+                ).limit(recent_limit)
+            ).all()
+            return tuple(self._map_memory(row) for row in reversed(newest))
         rows = tuple(
             self._session.execute(
                 query.order_by(EpisodicMemoryRow.occurred_at, EpisodicMemoryRow.memory_id)

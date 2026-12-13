@@ -3,18 +3,22 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 from uuid import UUID, uuid4
 
 if TYPE_CHECKING:
     from satori.application.assistant.calendar_service import CalendarAssistantService
-    from satori.application.assistant.source_answer_contracts import SourceTaskRequest
+    from satori.application.assistant.source_answer_contracts import (
+        SourceTaskRequest,
+        SourceTaskScope,
+    )
     from satori.application.assistant.source_answer_service import SourceAnswerService
     from satori.application.retrieval.adoption import MemoryIndexAdoptionRequest
     from satori.desktop.openai_runtime import DesktopOpenAIRuntime
     from satori.server.calendar_backend import CalendarRuntimeBindings
+    from satori.server.provider_attestation import OpenAIProviderAttestation
 
 from satori.application.affect.use_cases import AffectiveAppraisalProvider
 from satori.application.conversation.contracts import TalkInput
@@ -39,7 +43,6 @@ from satori.composition import (
 from satori.config import ConversationProviderKind, Settings
 from satori.desktop.voice.expression import project_voice_delivery
 from satori.domain.conversation_history import (
-    ConversationHistorySnapshot,
     InteractionStatus,
     SessionStatus,
 )
@@ -119,6 +122,7 @@ class DesktopBackend:
         providers: DesktopProviders | None = None,
         runtime_settings: Settings | None = None,
         openai_runtime: "DesktopOpenAIRuntime | None" = None,
+        provider_attestation: "OpenAIProviderAttestation | None" = None,
     ) -> None:
         self.data_directory = data_directory.expanduser().resolve()
         self.repository_directory = repository_directory.expanduser().resolve()
@@ -165,6 +169,18 @@ class DesktopBackend:
             self.data_directory, self.settings, providers
         ):
             raise DesktopBackendError("openai_runtime_binding_invalid")
+        from satori.server.provider_attestation import OpenAIProviderAttestation
+
+        self._provider_attestation = provider_attestation
+        if self._provider_attestation is None and openai_runtime is not None:
+            self._provider_attestation = openai_runtime.provider_attestation
+        if self._provider_attestation is not None and (
+            type(self._provider_attestation) is not OpenAIProviderAttestation
+            or not self._provider_attestation.bindings_valid(
+                self.data_directory, self.settings, providers
+            )
+        ):
+            raise DesktopBackendError("provider_attestation_binding_invalid")
         self._index_adoption_attempts: set[UUID] = set()
         self._http_client: OllamaHttpClient | None = None
         self._database: Database | None = None
@@ -238,7 +254,10 @@ class DesktopBackend:
             "supports_source_answers": self.supports_source_answers,
             "openai_runtime": self._openai_runtime.status()
             if self._openai_runtime is not None
-            else {"owned_openai_runtime": False, "supports_source_answers": False},
+            else {
+                "owned_openai_runtime": self._provider_attestation is not None,
+                "supports_source_answers": self.supports_source_answers,
+            },
             "session_id": self._session_id,
             "post_response_pending": len(self._post_tasks),
             "post_response_failures": sorted(self._post_failures),
@@ -258,11 +277,12 @@ class DesktopBackend:
 
     @property
     def supports_source_answers(self) -> bool:
-        owner = self._openai_runtime
+        owner = self._provider_attestation
         return (
             owner is not None
-            and owner.owns(self.data_directory, self.settings, self._providers)
-            and owner.status().get("supports_source_answers") is True
+            and not self._closing
+            and not self._closed
+            and owner.supports(self.data_directory, self.settings, self._providers)
         )
 
     async def adopt_openai_memory_index(
@@ -330,6 +350,40 @@ class DesktopBackend:
             clock=clock,
         )
 
+    def assistant_read_scope(
+        self, session_id: str, *, profile_id: UUID, timezone: str
+    ) -> "SourceTaskScope":
+        """Read the current canonical scope without resuming or creating a session.
+
+        The host still owns admission of profile/device/source grants. This seam
+        only proves that its requested session belongs to this Core's identity
+        and canonical counterparty; it does not confer source or model authority.
+        """
+        from satori.application.assistant.source_answer_contracts import SourceTaskScope
+        from satori.application.assistant.source_answer_reasoning import CoreSourceAnswerReasoner
+
+        try:
+            session = self._conversation().history.session(session_id)
+        except ConversationSessionNotFound as error:
+            raise DesktopBackendError("session_missing") from error
+        if session.status is not SessionStatus.OPEN:
+            raise DesktopBackendError("session_closed")
+        core = self._conversation()
+        scope = SourceTaskScope(
+            identity_id=UUID(core.talk.get_self.execute().identity.identity_id),
+            profile_id=profile_id,
+            session_id=UUID(session_id),
+            generation=uuid4(),
+            timezone=timezone,
+        )
+        CoreSourceAnswerReasoner(
+            core.talk,
+            core.emotion_status,
+            self.settings.conversation_provider.value + ":" + self.settings.conversation_model,
+            lambda: datetime.now(UTC),
+        ).require_scope(scope)
+        return scope
+
     def activate(self) -> dict[str, object]:
         """Explicit onboarding command; never enroll an existing identity."""
         initial = self._require_initial()
@@ -361,13 +415,16 @@ class DesktopBackend:
     def history(self, session_id: str | None = None) -> dict[str, object]:
         """Project immutable owner history into a small local UI response."""
         reader = self._conversation().history
-        all_history = reader.execute()
-        history = reader.execute(session_id=session_id) if session_id is not None else all_history
+        history, truncated = reader.window(
+            session_id=session_id,
+            session_limit=MAX_HISTORY_SESSIONS,
+            interaction_limit=MAX_HISTORY_INTERACTIONS,
+        )
         # Deliver newest whole interactions within a conservative UTF-8 budget.
         # The owner remains authoritative; this is explicit UI truncation only.
         selected = []
         chars = 0
-        for item in reversed(history.interactions[-MAX_HISTORY_INTERACTIONS:]):
+        for item in reversed(history.interactions):
             item_chars = len(item.user_message.content) + (
                 len(item.assistant_message.content) if item.assistant_message else 0
             )
@@ -375,7 +432,6 @@ class DesktopBackend:
                 break
             chars += item_chars
             selected.append(item)
-        sessions = all_history.sessions[-MAX_HISTORY_SESSIONS:]
         return {
             "sessions": [
                 {
@@ -384,7 +440,7 @@ class DesktopBackend:
                     "started_at": session.started_at.isoformat(),
                     "ended_at": session.ended_at.isoformat() if session.ended_at else None,
                 }
-                for session in sessions
+                for session in history.sessions
             ],
             "interactions": [
                 {
@@ -400,10 +456,7 @@ class DesktopBackend:
                 }
                 for item in reversed(selected)
             ],
-            "truncated": (
-                len(selected) < len(history.interactions)
-                or len(sessions) < len(all_history.sessions)
-            ),
+            "truncated": truncated or len(selected) < len(history.interactions),
         }
 
     def new_session(self) -> dict[str, object]:
@@ -411,15 +464,16 @@ class DesktopBackend:
         return {"session_id": self._session_id}
 
     def resume_session(self, session_id: str) -> dict[str, object]:
-        snapshot = self._conversation().history.execute(session_id=session_id)
-        if not snapshot.sessions or snapshot.sessions[0].status is SessionStatus.CLOSED:
+        if self._conversation().history.session(session_id).status is SessionStatus.CLOSED:
             raise DesktopBackendError("session_closed")
         self._session_id = session_id
         return {"session_id": session_id}
 
     def memories(self) -> dict[str, object]:
         """Read episodes through their owner; never expose a second write path."""
-        memories = self._conversation().memories.execute(include_archived=True)
+        memories = self._conversation().memories.execute(
+            include_archived=True, recent_limit=MAX_MEMORIES + 1
+        )
         selected = []
         chars = 0
         for memory in reversed(memories[-MAX_MEMORIES:]):
@@ -477,8 +531,11 @@ class DesktopBackend:
         self._require_mobile_field(session_id, limit=128, identifier=True)
 
         async def send_bound() -> dict[str, object]:
-            snapshot = self._session_snapshot(session_id)
-            if snapshot.sessions[0].status is SessionStatus.CLOSED:
+            try:
+                session = self._conversation().history.session(session_id)
+            except ConversationSessionNotFound as error:
+                raise DesktopBackendError("session_missing") from error
+            if session.status is SessionStatus.CLOSED:
                 raise DesktopBackendError("session_closed")
             try:
                 return await self._send(text, request_id, session_id)
@@ -496,7 +553,10 @@ class DesktopBackend:
         """
         self._require_mobile_field(session_id, limit=128, identifier=True)
         self._require_mobile_field(request_id, limit=128, identifier=True)
-        snapshot = self._session_snapshot(session_id)
+        try:
+            interaction = self._conversation().history.find_request(session_id, request_id)
+        except ConversationSessionNotFound as error:
+            raise DesktopBackendError("session_missing") from error
         result: dict[str, object] = {
             "state": "unknown",
             "session_id": session_id,
@@ -504,9 +564,7 @@ class DesktopBackend:
             "interaction_id": None,
             "text": None,
         }
-        for interaction in snapshot.interactions:
-            if interaction.client_request_id != request_id:
-                continue
+        if interaction is not None:
             result["state"] = interaction.status.value
             result["interaction_id"] = interaction.interaction_id
             if (
@@ -514,7 +572,6 @@ class DesktopBackend:
                 and interaction.assistant_message is not None
             ):
                 result["text"] = interaction.assistant_message.content
-            break
         return result
 
     @staticmethod
@@ -526,15 +583,6 @@ class DesktopBackend:
             or (identifier and value != value.strip())
         ):
             raise DesktopBackendError("invalid_request")
-
-    def _session_snapshot(self, session_id: str) -> ConversationHistorySnapshot:
-        try:
-            snapshot = self._conversation().history.execute(session_id=session_id)
-        except ConversationSessionNotFound as error:
-            raise DesktopBackendError("session_missing") from error
-        if not snapshot.sessions:
-            raise DesktopBackendError("session_missing")
-        return snapshot
 
     async def _owned_turn(
         self,

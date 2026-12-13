@@ -4,7 +4,10 @@ import MapKit
 @MainActor
 func runSelfTests() {
     var count = 0
-    func check(_ condition: @autoclosure () -> Bool) { precondition(condition()); count += 1 }
+    func check(_ condition: Bool) {
+        precondition(condition)
+        count += 1
+    }
     let point = Coordinate(latitude: 59.9398, longitude: 30.3146)
     let wall = ISO8601DateFormatter().date(from: "2026-10-31T12:00:00Z")!
     func input(_ city: String = "SYNTHETIC city", _ epoch: Int = 0, _ center: Coordinate? = nil) -> SearchInput {

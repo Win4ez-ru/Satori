@@ -167,6 +167,18 @@ def test_terminal_messages_preserve_headers_metadata_and_downstream_evidence(
                 is None
             )
         assert repository.get_history(scope=probe.scope).interactions == ()
+        session_id = action.proposal.root.session_id
+        window, truncated = repository.get_history_window(
+            scope=probe.scope, session_id=session_id, session_limit=10, interaction_limit=1
+        )
+        assert not window.interactions
+        assert not truncated
+        assert (
+            repository.find_visible_request(
+                scope=probe.scope, session_id=session_id, client_request_id="lifecycle-source"
+            )
+            is None
+        )
         assert session.execute(text("PRAGMA foreign_key_check")).all() == []
         for method, key in (
             (repository.get_interaction, action.proposal.root.interaction_id),

@@ -22,6 +22,11 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--preview", action="store_true")
     mode.add_argument("--adopt", action="store_true")
+    parser.add_argument(
+        "--enroll-stable-volume",
+        action="store_true",
+        help="Preview enrollment of the current macOS filesystem UUID for a legacy descriptor.",
+    )
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--expected-review-sha256")
     parser.add_argument("--request-id")
@@ -43,10 +48,15 @@ def main(argv: list[str] | None = None) -> int:
                 )
             ):
                 raise SourcePolicyError("binding_recovery_preview_does_not_adopt")
-            print(recovery.preview().model_dump_json(indent=2))
+            print(
+                recovery.preview(
+                    enroll_stable_volume=arguments.enroll_stable_volume
+                ).model_dump_json(indent=2)
+            )
             return 0
         if (
-            arguments.plan is None
+            arguments.enroll_stable_volume
+            or arguments.plan is None
             or arguments.expected_review_sha256 is None
             or arguments.request_id is None
             or not arguments.owner_adopts_current_files

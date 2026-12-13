@@ -16,11 +16,13 @@ from satori.application.assistant.source_answer_contracts import (
 )
 from satori.application.assistant.source_answer_intake import (
     named_incoming_contact,
+    normalized_literal,
     source_only_followup,
 )
 from satori.application.assistant.source_task_reads import (
     SOURCE_TASK_REFINEMENT,
     source_task_window,
+    task_agreement_contact,
 )
 
 
@@ -55,10 +57,6 @@ class SourceAnchorChoice(SourceDTO):
         ):
             raise ValueError("source_anchor_choice_invalid")
         return self
-
-
-def normalized_literal(value: str) -> str:
-    return " ".join(unicodedata.normalize("NFC", value).casefold().split())
 
 
 _GENERIC_TASK_WORDS = frozenset(
@@ -148,12 +146,24 @@ def compile_source_search_anchor(
     incoming = choice.anchor_kind == "person" and (
         request.sender_literal is not None or named_incoming_contact(original) is not None
     )
-    mail_query = f'from:("{anchor}")' if incoming else f'"{anchor}"'
+    agreement = task_agreement_contact(request)
+    telegram_match: Literal["text", "peer", "peer_dialogue"] = "text"
+    if agreement is not None:
+        if (
+            choice.anchor_kind != "person"
+            or selected.kind != "current_request"
+            or normalized_literal(anchor) != normalized_literal(agreement)
+        ):
+            raise SourceAnswerError("source_plan_agreement_mismatch")
+        telegram_match = "peer_dialogue"
+    elif incoming and "telegram" in request.sources:
+        telegram_match = "peer"
+    mail_query = f'from:("{anchor}")' if incoming and agreement is None else f'"{anchor}"'
     return SourceSearchPlan(
         status="search",
         mail_query=mail_query if "mail" in request.sources else None,
         telegram_query=anchor if "telegram" in request.sources else None,
-        telegram_match="peer" if incoming and "telegram" in request.sources else "text",
+        telegram_match=telegram_match,
         window_start=choice.window_start,
         window_end=choice.window_end,
         used_context_refs=(selected.ref,),
@@ -165,8 +175,16 @@ def plan_named_incoming_contact(
 ) -> SourceSearchPlan | None:
     request = SourceTaskRequest.model_validate(request)
     original, *refinements = request.user_text.split(SOURCE_TASK_REFINEMENT)
-    name = request.sender_literal or named_incoming_contact(original)
-    if name is None or any(source_only_followup(text) is None for text in refinements):
+    agreement = task_agreement_contact(request)
+    name = agreement or request.sender_literal or named_incoming_contact(original)
+    clarified_sender = request.sender_literal is not None and bool(
+        refinements and refinements[-1].strip().strip("«»") == request.sender_literal
+    )
+    if name is None or (
+        agreement is None
+        and not clarified_sender
+        and any(source_only_followup(text) is None for text in refinements)
+    ):
         return None
     current = next((item for item in projections if item.kind == "current_request"), None)
     if current is None:

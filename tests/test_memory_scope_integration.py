@@ -252,6 +252,20 @@ def test_full_context_isolation_survives_restart_and_whole_state_restore(
     newest_alice = _probe(migrated_database, counterparty="alice", prefix="scope-a-newest", day=3)
     _turn(newest_alice, f"Меня зовут {ALICE_MARKER}_02.", "scope-source-a-newest")
     _no_foreign_request_data(newest_alice, BOB_MARKER, _private_handles(migrated_database, "bob"))
+    memories = newest_alice.services.memories.execute()
+    assert len(memories) > 1
+    assert newest_alice.services.memories.execute(recent_limit=1) == memories[-1:]
+    assert bob.services.memories.execute(recent_limit=1) == bob.services.memories.execute()[-1:]
+    bob_window, truncated = bob.services.history.window(
+        session_id=None, session_limit=1, interaction_limit=1
+    )
+    assert not truncated
+    assert len(bob_window.interactions) == 1
+    assert bob_window.interactions[0].client_request_id == "scope-source-b"
+    assert (
+        bob.services.history.find_request(bob_window.sessions[0].session_id, "scope-source-a")
+        is None
+    )
     _assert_own_recall(migrated_database, prefix="scope-recall-before", day=4)
 
     url = str(migrated_database.engine.url)

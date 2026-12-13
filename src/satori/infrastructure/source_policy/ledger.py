@@ -7,13 +7,13 @@ import sqlite3
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from urllib.parse import quote
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
@@ -50,6 +50,7 @@ from satori.domain.source_policy import (
     SourcePolicyError,
 )
 from satori.infrastructure.artifacts import PrivateArtifactStore, _bound_parent
+from satori.infrastructure.source_policy import volume_identity
 from satori.infrastructure.source_policy.body_policy import (
     MAX_BODY_ACTIONS,
     MAX_BODY_REFERENCES,
@@ -89,6 +90,7 @@ class InstallationBinding:
     floor_id: str
     database_inode: tuple[int, int]
     lock_inode: tuple[int, int]
+    volume_uuid: str | None = None
 
 
 @lru_cache(maxsize=4)
@@ -138,15 +140,22 @@ class InstallationPolicyLedger:
         try:
             data = PrivateArtifactStore().read(self.binding_path, max_bytes=4096)
             value = json.loads(data)
-            if not isinstance(value, dict) or set(value) != {
-                "version",
-                "installation_id",
-                "floor_id",
-                "database_inode",
-                "lock_inode",
-            }:
+            if not isinstance(value, dict):
                 raise ValueError
-            if type(value["version"]) is not int or value["version"] != 1:
+            keys = {"version", "installation_id", "floor_id", "database_inode", "lock_inode"}
+            version = value.get("version")
+            stable_uuid = None
+            if type(version) is not int or version not in (1, 2):
+                raise ValueError
+            if version == 2:
+                keys.add("volume_uuid")
+                stable_uuid = value.get("volume_uuid")
+                if not isinstance(stable_uuid, str):
+                    raise ValueError
+                parsed = UUID(stable_uuid)
+                if not parsed.int or str(parsed) != stable_uuid:
+                    raise ValueError
+            if set(value) != keys:
                 raise ValueError
             for name in ("installation_id", "floor_id"):
                 if not isinstance(value[name], str) or not value[name] or len(value[name]) > 128:
@@ -161,8 +170,12 @@ class InstallationPolicyLedger:
                 ):
                     raise ValueError
                 inodes.append((pair[0], pair[1]))
+            if stable_uuid is not None and inodes[0][0] != inodes[1][0]:
+                raise ValueError
             self._file_stamp(self.binding_path)
-            return InstallationBinding(value["installation_id"], value["floor_id"], *inodes)
+            return InstallationBinding(
+                value["installation_id"], value["floor_id"], inodes[0], inodes[1], stable_uuid
+            )
         except (OSError, ValueError, TypeError, KeyError):
             raise SourcePolicyError("policy_installation_binding_unavailable") from None
 
@@ -193,9 +206,25 @@ class InstallationPolicyLedger:
 
     def validate_binding(self) -> InstallationBinding:
         binding = self.read_binding()
-        if self._file_stamp(self.database_path)[:2] != binding.database_inode:
+        database = self._file_stamp(self.database_path)[:2]
+        lock = self._file_stamp(self.lock_path)[:2]
+        if binding.volume_uuid is not None:
+            if (
+                database[0] != lock[0]
+                or self._file_stamp(self.binding_path)[0] != database[0]
+                or volume_identity.volume_uuid(self.database_path, database[0])
+                != binding.volume_uuid
+            ):
+                raise SourcePolicyError("policy_volume_binding_invalid")
+            # Use this mount's dev_t for every subsequent barrier and SQLite check.
+            binding = replace(
+                binding,
+                database_inode=(database[0], binding.database_inode[1]),
+                lock_inode=(lock[0], binding.lock_inode[1]),
+            )
+        if database != binding.database_inode:
             raise SourcePolicyError("policy_floor_binding_invalid")
-        if self._file_stamp(self.lock_path)[:2] != binding.lock_inode:
+        if lock != binding.lock_inode:
             raise SourcePolicyError("policy_lock_binding_invalid")
         return binding
 
@@ -203,7 +232,8 @@ class InstallationPolicyLedger:
     def _binding_descriptor_bytes(binding: InstallationBinding) -> bytes:
         return json.dumps(
             {
-                "version": 1,
+                "version": 1 if binding.volume_uuid is None else 2,
+                **({"volume_uuid": binding.volume_uuid} if binding.volume_uuid is not None else {}),
                 "installation_id": binding.installation_id,
                 "floor_id": binding.floor_id,
                 "database_inode": binding.database_inode,
@@ -275,8 +305,15 @@ class InstallationPolicyLedger:
                 finally:
                     os.close(descriptor)
                 os.fsync(parent)
+            stable_uuid = None
+            if volume_identity.supported():
+                if database_inode[0] != lock_inode[0]:
+                    raise SourcePolicyError("policy_volume_binding_invalid")
+                stable_uuid = volume_identity.volume_uuid(self.database_path, database_inode[0])
             self._publish_binding_descriptor(
-                InstallationBinding(installation_id, floor_id, database_inode, lock_inode)
+                InstallationBinding(
+                    installation_id, floor_id, database_inode, lock_inode, stable_uuid
+                )
             )
             return self.validate_binding()
         except SourcePolicyError:

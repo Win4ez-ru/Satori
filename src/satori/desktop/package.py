@@ -428,7 +428,8 @@ def _hidden_imports(repository: Path) -> list[str]:
         parts = path.relative_to(source).with_suffix("").parts
         if parts[-1] == "__init__":
             parts = parts[:-1]
-        names.add(".".join(parts))
+        if all(part.isidentifier() for part in parts):
+            names.add(".".join(parts))
     return sorted(names)
 
 

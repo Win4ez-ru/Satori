@@ -21,6 +21,9 @@ from satori.application.assistant.contracts import (
     require_timezone,
     require_utc,
 )
+from satori.application.assistant.dialogue_contracts import CalendarDialogueAudit
+from satori.application.assistant.read_service import CalendarReadBinding
+from satori.application.assistant.source_answer_contracts import SourceTaskScope
 from satori.infrastructure.assistant.caldav import ICloudCalDAVAdapter
 from satori.infrastructure.assistant.caldav_transport import CalDAVHTTP
 from satori.server.calendar_backend import CalendarRuntimeBindings
@@ -172,6 +175,38 @@ class ICloudCalendarHost:
         self._require_host()
         return CalendarRuntimeBindings(
             source=self.source, actions=self.actions, clock=self.now, live_scope=self.live_scope
+        )
+
+    def read_binding(
+        self, *, device_id: str, audit: Callable[[CalendarDialogueAudit], None]
+    ) -> CalendarReadBinding:
+        """Explicit trusted host selection of one phone; no grant inferred from chat."""
+        device_id = require_identifier(device_id)
+        scope = self.live_scope()
+        grant = self.coordinator.grant
+        if grant is None:
+            raise CalendarPlanningError("calendar_read_scope_unavailable")
+
+        def require() -> None:
+            if self.live_scope() != scope:
+                raise CalendarPlanningError("calendar_read_scope_unavailable")
+            self.source.require(scope, read_grant_id=grant.grant_id)
+
+        require()
+        return CalendarReadBinding(
+            reads=self.coordinator,
+            read_events=self.adapter.read_events,
+            scope=SourceTaskScope(
+                identity_id=scope.identity_id,
+                profile_id=scope.profile_id,
+                session_id=scope.session_id,
+                generation=scope.generation,
+                timezone=scope.timezone,
+            ),
+            grant=grant,
+            device_id=device_id,
+            require_live=require,
+            audit=audit,
         )
 
     def revoke(self) -> None:

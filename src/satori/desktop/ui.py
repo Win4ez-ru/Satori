@@ -65,9 +65,11 @@ from satori.desktop.calendar_chat_controller import CalendarChatController
 from satori.desktop.calendar_chat_ui import CalendarConversationPanel
 from satori.desktop.calendar_dialogue_ui import CalendarDialoguePanel
 from satori.desktop.calendar_ui import CalendarPanel
+from satori.desktop.call_inbox_ui import CallInboxDialog
 from satori.desktop.install import autostart_enabled, set_autostart
 from satori.desktop.mail_lookup_handoff import MailLookupHandoff
 from satori.desktop.mail_ui import MailPanel
+from satori.desktop.meeting_watch_ui import MeetingWatchCard
 from satori.desktop.mobile_bridge import MobileBridge
 from satori.desktop.mobile_gateway.contracts import GatewayFault, ScopeBinding
 from satori.desktop.mobile_settings_ui import MobileProfileChangeError, MobileSettingsPanel
@@ -98,6 +100,7 @@ from satori.desktop.voice_ui import VoiceContext, VoicePanel
 from satori.desktop.worker import WorkerResponse
 from satori.desktop.workspace_ui import ConversationPage, DesktopWorkspace, show_plain_history
 from satori.infrastructure.artifacts import PrivateArtifactStore
+from satori.infrastructure.calls.inbox import CallInbox
 
 
 class DesktopApplication(QApplication):
@@ -162,6 +165,7 @@ class DesktopWindow(QMainWindow):
         self.synchronize_session = False
         self.busy = False
         self._background_failures = 0
+        self._core_initialized = False
         self.activated = False
         self.stopping = False
         self.quitting = False
@@ -182,7 +186,9 @@ class DesktopWindow(QMainWindow):
         self.setWindowTitle("Сатори")
         self.resize(1000, 720)
         self.setWindowIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon))
+        self.call_inbox = CallInbox(preferences.data_directory)
         self.workspace = DesktopWorkspace(self)
+        self.workspace.call_inbox_button.clicked.connect(self._open_call_inbox)
         self.setPalette(self.workspace.palette())
         self.state = QLabel("Диалог выключен")
         self.state.setWordWrap(True)
@@ -434,6 +440,11 @@ class DesktopWindow(QMainWindow):
         if record.delivery_state not in {"scheduled", "delivered"}:
             # Foreground-process fallback only; this is not a delivery receipt.
             self.tray.showMessage("Сатори", "Пришло время напоминания. Открой список в Сатори.")
+
+    def _open_call_inbox(self) -> None:
+        dialog = CallInboxDialog(self.call_inbox, self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _open_conversation(self) -> None:
         self.tabs.setCurrentWidget(self.conversation_page)
@@ -818,6 +829,22 @@ class DesktopWindow(QMainWindow):
         self.history_stack.addWidget(self.transcript)
         self.transcript.textChanged.connect(self._refresh_chat_placeholder)
         layout.addWidget(self.history_stack, 1)
+        self.watch_card = MeetingWatchCard(
+            self.telegram_panel.controller,
+            self.assistant,
+            self._calendar_foreground,
+            page,
+            chat=lambda: self.session_id,
+            idle=lambda: (
+                not self.busy
+                and self.calendar_chat.card is None
+                and not self.source_answer.busy
+                and self.source_answer.card is None
+                and not self.editor.toPlainText().strip()
+            ),
+        )
+        self.telegram_panel.controller.changed.connect(self.assistant.clear_stale_meeting)
+        layout.addWidget(self.watch_card)
         self.task_card = TaskCardView(self.assistant)
         self.task_card.action_requested.connect(self._open_settings_section)
         self.assistant.changed.connect(self._refresh_chat_placeholder)
@@ -830,7 +857,9 @@ class DesktopWindow(QMainWindow):
         layout.addWidget(self.calendar_chat_panel)
         self.source_answer_panel = ConversationSourcePanel(self.source_answer, parent=page)
         self.source_answer_panel.settings_requested.connect(self._open_gpt_settings)
+        self.source_answer_panel.call_inbox_requested.connect(self._open_call_inbox)
         self.source_answer.changed.connect(self._refresh_chat_placeholder)
+        self.source_answer.changed.connect(self.assistant.clear_stale_meeting)
         layout.addWidget(self.source_answer_panel)
         quick = QHBoxLayout()
         for title, draft in (
@@ -1112,6 +1141,7 @@ class DesktopWindow(QMainWindow):
         self._set_state("Диалог: запускается…")
 
     def _started_once(self) -> None:
+        self._core_initialized = False
         self.request("initialize")
 
     def _bind_calendar_context(self) -> None:
@@ -1401,8 +1431,16 @@ class DesktopWindow(QMainWindow):
             return
         if message.get("event") == "error":
             error = message.get("error", {})
-            self._set_state("Операция не завершена")
-            self.log(f"Ошибка Core: {error.get('code', 'unknown')}")
+            code = error.get("code", "unknown")
+            if command == "initialize" or code == "runtime_not_open":
+                self._core_initialized = False
+                self.activated = False
+                self.send_button.setEnabled(False)
+            if command == "initialize" and code == "source_policy_rejected":
+                self._set_state("Проверка хранилища не пройдена. Открой диагностику профиля.")
+            else:
+                self._set_state("Операция не завершена")
+            self.log(f"Ошибка Core: {code}")
             if command != "status":
                 QMessageBox.warning(self, "Сатори", str(error.get("message", "Ошибка Core")))
             self.voice_panel.refresh()
@@ -1412,6 +1450,8 @@ class DesktopWindow(QMainWindow):
         if isinstance(received_session, str) and received_session != self.session_id:
             self._reset_calendar_dialogue()
         if command in {"initialize", "activate", "status"}:
+            if command == "initialize":
+                self._core_initialized = True
             identity = data.get("identity_id")
             self._calendar_identity = identity if isinstance(identity, str) else None
             provider, model = data.get("provider"), data.get("model")
@@ -1560,6 +1600,15 @@ class DesktopWindow(QMainWindow):
             )
             return
         if text.strip() and not self.busy and self.activated and not self.viewing_closed:
+            meeting = self.source_answer.meeting_calendar_followup(text)
+            if meeting is not None:
+                self.calendar_chat.pause_for_chat()
+                self.editor.clear()
+                self.voice_panel.cancel()
+                self.assistant.check_meeting(
+                    meeting, current=self.source_answer.current_cited_telegram
+                )
+                return
             if self.source_answer.answer_source_choice(text):
                 self.editor.clear()
                 self.voice_panel.cancel()
@@ -1688,7 +1737,7 @@ class DesktopWindow(QMainWindow):
 
     def _poll_status(self) -> None:
         self.voice_panel.refresh()
-        if not self.busy and "status" not in self.pending.values():
+        if self._core_initialized and not self.busy and "status" not in self.pending.values():
             self.request("status")
 
     def _discard_stderr(self) -> None:
@@ -1748,6 +1797,7 @@ class DesktopWindow(QMainWindow):
                 self._try_finish_quit()
 
     def _finished(self, exit_code: int, _exit_status: QProcess.ExitStatus) -> None:
+        self._core_initialized = False
         self.supports_source_answers = False
         self.gpt_settings.core_stopped()
         self.mobile_bridge.invalidate_scope()
@@ -1979,6 +2029,7 @@ class DesktopWindow(QMainWindow):
             self._telegram_runtime_changed()
         self._reset_calendar_dialogue()
         if profile_changed:
+            self.call_inbox = CallInbox(updated.data_directory)
             self.transcript.clear()
             self.memory_view.clear()
             self.sessions.clear()

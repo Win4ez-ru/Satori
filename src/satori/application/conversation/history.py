@@ -137,10 +137,48 @@ class GetConversationHistory:
         scope = scope or self.scope_provider()
         with self.unit_of_work_factory() as unit_of_work:
             if session_id is not None:
-                session = unit_of_work.conversation_history.get_session(session_id)
-                if session is None or not _session_matches(session, scope):
-                    raise ConversationSessionNotFound("conversation session unavailable in scope")
+                self._require_session(unit_of_work, session_id, scope)
             return unit_of_work.conversation_history.get_history(scope=scope, session_id=session_id)
+
+    @staticmethod
+    def _require_session(
+        unit: ConversationHistoryUnitOfWork, session_id: str, scope: MemoryScope
+    ) -> ConversationSession:
+        session = unit.conversation_history.get_session(session_id)
+        if session is None or not _session_matches(session, scope):
+            raise ConversationSessionNotFound("conversation session unavailable in scope")
+        return session
+
+    def session(self, session_id: str) -> ConversationSession:
+        scope = self.scope_provider()
+        with self.unit_of_work_factory() as unit:
+            return self._require_session(unit, session_id, scope)
+
+    def window(
+        self, *, session_id: str | None, session_limit: int, interaction_limit: int
+    ) -> tuple[ConversationHistorySnapshot, bool]:
+        scope = self.scope_provider()
+        if min(session_limit, interaction_limit) < 1:
+            raise ValueError("history window limits must be positive")
+        with self.unit_of_work_factory() as unit:
+            if session_id is not None:
+                self._require_session(unit, session_id, scope)
+            return unit.conversation_history.get_history_window(
+                scope=scope,
+                session_id=session_id,
+                session_limit=session_limit,
+                interaction_limit=interaction_limit,
+            )
+
+    def find_request(
+        self, session_id: str, client_request_id: str
+    ) -> ConversationInteraction | None:
+        scope = self.scope_provider()
+        with self.unit_of_work_factory() as unit:
+            self._require_session(unit, session_id, scope)
+            return unit.conversation_history.find_visible_request(
+                scope=scope, session_id=session_id, client_request_id=client_request_id
+            )
 
 
 @dataclass(frozen=True, slots=True)

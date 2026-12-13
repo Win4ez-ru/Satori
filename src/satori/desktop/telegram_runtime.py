@@ -26,6 +26,12 @@ from satori.application.assistant.source_answer_contracts import (
     SourceTaskSnapshot,
 )
 from satori.application.assistant.source_task_reads import task_search_admission, task_snapshot
+from satori.application.assistant.telegram_contact_aliases import (
+    AliasCommand,
+    AliasOperation,
+    AliasResult,
+)
+from satori.desktop.meeting_watch import MeetingNotice
 from satori.desktop.source_status import (
     ConnectionStatus,
     SnapshotStatus,
@@ -303,6 +309,11 @@ class TelegramRuntimeController(QObject):
         self.visible = False
         self.last_activity = self.clock()
         self.status = "runtime_unavailable"
+        self.watch_id: str | None = None
+        self.watch_title = ""
+        self.watch_active = False
+        self.watch_notice: MeetingNotice | None = None
+        self.watch_deadline = 0.0
         self.io_diagnostic = "NOT_STARTED"
         self.exit_description = "NOT_OBSERVED"
         self._task_flight: _TelegramTaskFlight | None = None
@@ -310,6 +321,8 @@ class TelegramRuntimeController(QObject):
         self._task_sent: dict[str, tuple[UUID, str]] = {}
         self._task_completed: set[str] = set()
         self._task_revocation_epoch = 0
+        self.alias_result: AliasResult | None = None
+        self._visible_alias_request: str | None = None
         self._reply_qualification: TelegramReplyQualification | None = None
         self.reply_view = TelegramReplyView()
         self._reply_pending: tuple[str, tuple[object, ...] | None, str] | None = None
@@ -691,6 +704,12 @@ class TelegramRuntimeController(QObject):
 
     def _receive(self, event: dict[str, object]) -> None:
         assert self.state is not None
+        if event.get("v") == 6:
+            self._receive_watch(event)
+            return
+        if type(event.get("v")) is int and event.get("v") == 4:
+            self._receive_alias(event)
+            return
         if type(event.get("v")) is int and event.get("v") == 3:
             self._receive_task(event)
             return
@@ -782,6 +801,7 @@ class TelegramRuntimeController(QObject):
     ) -> None:
         if not self._current(process, generation):
             return
+        self.clear_watch()
         # Revoke before consuming the final tail: it may contain cleanup metadata,
         # but may never repopulate source text after actual process termination.
         if self.state:
@@ -804,6 +824,8 @@ class TelegramRuntimeController(QObject):
         self._request_deadline = self._auth_deadline = 0
         self._request_id = None
         self.status = "stopped"
+        self.alias_result = None
+        self._visible_alias_request = None
         process.deleteLater()
         if self._next_profile is not None:
             self._apply_profile(self._next_profile)
@@ -865,6 +887,88 @@ class TelegramRuntimeController(QObject):
         )
         self.changed.emit()
         return result
+
+    def clear_watch(self) -> None:
+        self.watch_id = None
+        self.watch_active = False
+        self.watch_title = ""
+        self.watch_notice = None
+        self.watch_deadline = 0.0
+
+    def _watch_packet(self, payload: dict[str, object]) -> bool:
+        process = self.process
+        if not self.live or process is None or len(self._pending_writes) >= 8:
+            return False
+        data = json.dumps(payload, separators=(",", ":")).encode() + b"\n"
+        if sum(map(len, self._pending_writes)) + len(data) + process.bytesToWrite() > 65536:
+            return False
+        self._pending_writes.append(data)
+        self._flush_writes(process, self.generation)
+        return self.live
+
+    def watch_selected(self) -> bool:
+        state = self.state
+        if (
+            self.watch_id
+            or not self.read_enabled
+            or not self.reviewed_reply_enabled
+            or state is None
+        ):
+            return False
+        token = uuid4().hex
+        self.watch_id, self.watch_title = token, state.selected_title
+        self.watch_deadline = min(self.clock() + 86400, state.session_deadline)
+        if not self._watch_packet(
+            {
+                "v": 6,
+                "command": "start",
+                "watch_id": token,
+                "selected": state.selected,
+                "consent": True,
+            }
+        ):
+            self.clear_watch()
+            return False
+        self.changed.emit()
+        return True
+
+    def stop_watch(self) -> None:
+        token = self.watch_id
+        self.clear_watch()
+        if (
+            token
+            and self.live
+            and not self._watch_packet({"v": 6, "command": "stop", "watch_id": token})
+        ):
+            self._request_close()
+        self.changed.emit()
+
+    def _receive_watch(self, event: dict[str, object]) -> None:
+        state = self.state
+        assert state is not None
+        kind = event.get("type")
+        common = {"v", "event_seq", "type", "watch_id"}
+        require(type(event.get("v")) is int and event["v"] == 6)
+        require(type(event.get("event_seq")) is int and event["event_seq"] == state.sequence + 1)
+        require(
+            (kind in {"watch_started", "watch_stopped", "watch_cleared"} and set(event) == common)
+            or (kind == "watch_notice" and set(event) == common | {"notice"})
+        )
+        state.sequence += 1
+        if not self.watch_id or self.watch_id != event["watch_id"] or not self.live:
+            return
+        if kind == "watch_stopped" or not state.confirmed or self.clock() >= self.watch_deadline:
+            self.clear_watch()
+        elif kind == "watch_cleared":
+            require(self.watch_active)
+            self.watch_notice = None
+        elif kind == "watch_started":
+            require(not self.watch_active)
+            self.watch_active = True
+        else:
+            require(self.watch_active)
+            self.watch_notice = MeetingNotice.model_validate_json(json.dumps(event["notice"]))
+        self.changed.emit()
 
     def read_selected(self) -> bool:
         self.poll()
@@ -1078,6 +1182,84 @@ class TelegramRuntimeController(QObject):
     def page_search_is_current(self, result: TelegramPageSearchResult) -> bool:
         """Required before transient display; the result is not source authority."""
         return result_is_current(self, result)
+
+    def manage_alias(
+        self, operation: AliasOperation, *, label: str | None = None, binding_id: UUID | None = None
+    ) -> bool:
+        session = self.state
+        process = self.process
+        if (
+            session is None
+            or process is None
+            or not self.list_enabled
+            or self.task_account_binding is None
+            or self._pending_writes
+            or len(session.sent) >= 4096
+            or process.bytesToWrite() > 60000
+            or (operation == "bind" and (not self.read_enabled or session.stale))
+            or (
+                operation == "forget"
+                and (
+                    self.alias_result is None
+                    or not any(item.binding_id == binding_id for item in self.alias_result.aliases)
+                )
+            )
+        ):
+            return False
+        ident = uuid4().hex
+        try:
+            command = AliasCommand(
+                operation=operation,
+                request_id=ident,
+                label=label,
+                binding_id=binding_id,
+                selection=session.selected if operation == "bind" else None,
+            )
+        except ValueError:
+            return False
+        self._visible_alias_request = ident
+        session.sent[ident] = Sent("alias_" + operation, session.epoch, self.clock())
+        self._request_id, self._request_deadline = ident, self.clock() + 30
+        self._pending_writes.append(command.model_dump_json().encode() + b"\n")
+        self._flush_writes(process, self.generation)
+        self.changed.emit()
+        return True
+
+    def _receive_alias(self, packet: dict[str, object]) -> None:
+        result = AliasResult.model_validate_json(json.dumps(packet))
+        state = self.state
+        assert state is not None
+        sent = state.sent.get(result.request_id)
+        require(
+            result.event_seq == state.sequence + 1
+            and sent is not None
+            and sent.command in {"alias_list", "alias_bind", "alias_forget"}
+        )
+        assert sent is not None
+        allowed = {
+            "alias_list": {"listed"},
+            "alias_bind": {"saved", "conflict", "limit"},
+            "alias_forget": {"removed"},
+        }
+        require(result.status == "unavailable" or result.status in allowed[sent.command])
+        del state.sent[result.request_id]
+        state.sequence += 1
+        if self._request_id == result.request_id:
+            self._request_id, self._request_deadline = None, 0
+        if result.status in {"saved", "removed"}:
+            self._task_revocation_epoch += 1
+        self.alias_result = (
+            result
+            if (
+                self.visible
+                and self._visible_alias_request == result.request_id
+                and sent.epoch == state.epoch
+                and self.task_account_binding is not None
+            )
+            else None
+        )
+        self._visible_alias_request = None
+        self.changed.emit()
 
     def configure_reviewed_replies(self, qualification: TelegramReplyQualification) -> bool:
         """Root-only opt-in to new code; no account or send grant is created."""
@@ -1305,6 +1487,8 @@ class TelegramRuntimeController(QObject):
         self.visible = bool(visible)
 
     def conceal(self) -> None:
+        self.alias_result = None
+        self._visible_alias_request = None
         self._clear_reply_local()
         self.visible = False
         state = self.state
@@ -1325,6 +1509,9 @@ class TelegramRuntimeController(QObject):
         self.changed.emit()
 
     def _request_close(self) -> None:
+        self.clear_watch()
+        self.alias_result = None
+        self._visible_alias_request = None
         self._task_flight = None
         self._task_retained = None
         self._clear_reply_local()
@@ -1346,6 +1533,9 @@ class TelegramRuntimeController(QObject):
         self.disconnect_account()
 
     def _apply_profile(self, path: Path) -> None:
+        self.clear_watch()
+        self.alias_result = None
+        self._visible_alias_request = None
         self._task_flight = None
         self._task_retained = None
         self._task_sent.clear()
@@ -1382,6 +1572,8 @@ class TelegramRuntimeController(QObject):
     def poll(self) -> None:
         if self.process is None:
             return
+        if self.watch_id and self.clock() >= self.watch_deadline:
+            self.stop_watch()
         flight = self._task_flight
         if flight is not None:
             if not self._task_current(flight):

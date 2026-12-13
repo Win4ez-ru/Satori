@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -11,13 +12,17 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from satori.application.source_policy.binding_recovery import AdoptCurrentBindingFiles
+from satori.application.source_policy.binding_recovery import (
+    AdoptCurrentBindingFiles,
+    DeviceBindingRecoveryPlan,
+)
 from satori.binding_recovery_cli import main as recovery_cli
 from satori.composition import build_initial_self_services
 from satori.domain.source_policy import SourcePolicyError
 from satori.infrastructure.artifacts import PrivateArtifactStore
 from satori.infrastructure.persistence.database import Database
 from satori.infrastructure.seeds.loader import JsonSeedLoader
+from satori.infrastructure.source_policy import volume_identity
 from satori.infrastructure.source_policy.barrier import PolicyBarrier
 from satori.infrastructure.source_policy.binding_recovery import (
     LedgerDeviceBindingRecovery,
@@ -52,8 +57,10 @@ def recovery(migrated_database: Database, tmp_path: Path) -> LedgerDeviceBinding
     return LedgerDeviceBindingRecovery(ledger, Path(str(migrated_database.engine.url.database)))
 
 
-def command(recovery: LedgerDeviceBindingRecovery) -> AdoptCurrentBindingFiles:
-    plan = recovery.preview()
+def command(
+    recovery: LedgerDeviceBindingRecovery, *, enroll_stable_volume: bool = False
+) -> AdoptCurrentBindingFiles:
+    plan = recovery.preview(enroll_stable_volume=enroll_stable_volume)
     return AdoptCurrentBindingFiles(
         plan=plan,
         expected_review_sha256=plan.review_sha256,
@@ -447,9 +454,11 @@ def test_context_teardown_failure_cannot_leave_a_successful_receipt(
 
     @contextmanager
     def inspection_close_failure(
-        ledger: InstallationPolicyLedger, canonical: Path
+        ledger: InstallationPolicyLedger, canonical: Path, *, enroll_stable_volume: bool = False
     ) -> Iterator[_Inspection]:
-        with original_inspection(ledger, canonical) as observed:
+        with original_inspection(
+            ledger, canonical, enroll_stable_volume=enroll_stable_volume
+        ) as observed:
             yield observed
         raise OSError("synthetic inspection finalizer failure")
 
@@ -478,3 +487,154 @@ def test_context_teardown_failure_cannot_leave_a_successful_receipt(
     assert result.descriptor_devices_updated is True
     assert json.loads(Path(result.receipt_path).read_bytes())["status"] == "outcome_unknown"
     assert Path(result.claim_path).is_file()
+
+
+_TEST_VOLUME = "b30633e0-be92-4be2-87a8-9ab34544351a"
+_OTHER_VOLUME = "679db125-aa67-42b7-97d6-fa796701243d"
+
+
+@pytest.mark.parametrize("legacy_still_valid", [True, False])
+def test_owner_can_enroll_stable_volume_and_reopen_after_mount_renumbering(
+    recovery: LedgerDeviceBindingRecovery,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_still_valid: bool,
+) -> None:
+    from satori.infrastructure.source_policy.runtime import SourcePolicyRuntime
+
+    ledger = recovery.ledger
+    monkeypatch.setattr(volume_identity, "volume_uuid", lambda _path, _device: _TEST_VOLUME)
+    if legacy_still_valid:
+        recovery.adopt(command(recovery))
+    before = fingerprints(recovery)
+    reviewed = command(recovery, enroll_stable_volume=True)
+    assert reviewed.plan.format == "satori-stable-volume-enrollment-v2"
+    assert fingerprints(recovery) == before
+    assert ledger.read_binding().volume_uuid is None
+    receipt = recovery.adopt(reviewed)
+    assert receipt.status == "adopted"
+    assert receipt.canonical_floor_lock_unchanged
+    assert receipt.descriptor_devices_updated is not legacy_still_valid
+    descriptor = json.loads(ledger.binding_path.read_bytes())
+    assert descriptor["version"] == 2
+    assert descriptor["volume_uuid"] == _TEST_VOLUME
+    for name in ("database_inode", "lock_inode"):
+        descriptor[name][0] += 50  # Stored dev_t on the synthetic previous mount.
+    ledger.binding_path.write_text(json.dumps(descriptor))
+    before_reopen = ledger.binding_path.read_bytes()
+    reopened = SourcePolicyRuntime(ledger.directory, reviewed.plan.identity_id)
+    with reopened.shared() as policy:
+        assert policy.floor_id == reviewed.plan.floor_id
+    assert ledger.binding_path.read_bytes() == before_reopen
+    for name in ("satori-test.db", "policy.sqlite", "policy.lock"):
+        assert fingerprints(recovery)[name] == before[name]
+
+
+def test_other_volume_rejected_even_with_unchanged_device_and_inode(
+    recovery: LedgerDeviceBindingRecovery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(volume_identity, "volume_uuid", lambda _path, _device: _TEST_VOLUME)
+    assert recovery.adopt(command(recovery, enroll_stable_volume=True)).normal_binding_valid
+    monkeypatch.setattr(volume_identity, "volume_uuid", lambda _path, _device: _OTHER_VOLUME)
+    with pytest.raises(SourcePolicyError, match="policy_volume_binding_invalid"):
+        recovery.ledger.validate_binding()
+    with pytest.raises(SourcePolicyError, match="binding_recovery_existing_stable_anchor"):
+        recovery.preview(enroll_stable_volume=True)
+
+
+def test_stable_volume_does_not_tolerate_inode_replacement_or_missing_lookup(
+    recovery: LedgerDeviceBindingRecovery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(volume_identity, "volume_uuid", lambda _path, _device: _TEST_VOLUME)
+    assert recovery.adopt(command(recovery, enroll_stable_volume=True)).normal_binding_valid
+    with monkeypatch.context() as unavailable:
+
+        def fail(_path: Path, _device: int) -> str:
+            raise SourcePolicyError("policy_volume_identity_unavailable")
+
+        unavailable.setattr(volume_identity, "volume_uuid", fail)
+        with pytest.raises(SourcePolicyError, match="policy_volume_identity_unavailable"):
+            recovery.ledger.validate_binding()
+    lock = recovery.ledger.lock_path
+    replacement = lock.with_suffix(".replacement")
+    replacement.touch(mode=0o600)
+    os.replace(replacement, lock)
+    with pytest.raises(SourcePolicyError, match="policy_lock_binding_invalid"):
+        recovery.ledger.validate_binding()
+
+
+def test_volume_change_between_review_and_adoption_consumes_no_review(
+    recovery: LedgerDeviceBindingRecovery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(volume_identity, "volume_uuid", lambda _path, _device: _TEST_VOLUME)
+    reviewed = command(recovery, enroll_stable_volume=True)
+    before = fingerprints(recovery)
+    monkeypatch.setattr(volume_identity, "volume_uuid", lambda _path, _device: _OTHER_VOLUME)
+    with pytest.raises(SourcePolicyError, match="binding_recovery_review_stale"):
+        recovery.adopt(reviewed)
+    assert fingerprints(recovery) == before
+    assert not (recovery.ledger.directory / "binding-recovery").exists()
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_new_installation_enrolls_using_supported_filesystem_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, supported: bool
+) -> None:
+    ledger = InstallationPolicyLedger(tmp_path / "policy")
+    monkeypatch.setattr(volume_identity, "supported", lambda: supported)
+    monkeypatch.setattr(volume_identity, "volume_uuid", lambda _path, _device: _TEST_VOLUME)
+    inode = PolicyBarrier.create(ledger.lock_path)
+    with PolicyBarrier(ledger.lock_path, expected_inode=inode).lease(exclusive=True):
+        binding = ledger.initialize(inode)
+    assert binding.volume_uuid == (_TEST_VOLUME if supported else None)
+    descriptor = json.loads(ledger.binding_path.read_bytes())
+    assert descriptor["version"] == (2 if supported else 1)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin fgetattrlist on an actual volume")
+def test_macos_kernel_volume_uuid_on_open_temporary_directory(tmp_path: Path) -> None:
+    from uuid import UUID
+
+    member = tmp_path / "member"
+    member.touch()
+    native = volume_identity.volume_uuid(member, member.stat().st_dev)
+    assert UUID(native).int != 0
+    assert volume_identity.volume_uuid(tmp_path / "another", member.stat().st_dev) == native
+    with pytest.raises(SourcePolicyError, match="policy_volume_binding_invalid"):
+        volume_identity.volume_uuid(member, member.stat().st_dev + 1)
+
+
+def test_cli_reviews_stable_volume_without_applying_changes(
+    recovery: LedgerDeviceBindingRecovery,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(volume_identity, "volume_uuid", lambda _path, _device: _TEST_VOLUME)
+    before = fingerprints(recovery)
+    assert (
+        recovery_cli(
+            [
+                "--preview",
+                "--enroll-stable-volume",
+                "--policy-directory",
+                str(recovery.ledger.directory),
+                "--canonical-database",
+                str(recovery.canonical),
+            ]
+        )
+        == 0
+    )
+    plan = DeviceBindingRecoveryPlan.model_validate_json(capsys.readouterr().out)
+    assert plan.format == "satori-stable-volume-enrollment-v2"
+    assert plan.review_sha256 != recovery.preview().review_sha256
+    assert fingerprints(recovery) == before
+
+
+@pytest.mark.parametrize("uuid", [None, "", "not-a-uuid", "00000000-0000-0000-0000-000000000000"])
+def test_invalid_stable_descriptor_refused_before_volume_lookup(
+    recovery: LedgerDeviceBindingRecovery, uuid: str | None
+) -> None:
+    path = recovery.ledger.binding_path
+    descriptor = json.loads(path.read_bytes()) | {"version": 2, "volume_uuid": uuid}
+    path.write_text(json.dumps(descriptor))
+    with pytest.raises(SourcePolicyError, match="policy_installation_binding_unavailable"):
+        recovery.ledger.validate_binding()

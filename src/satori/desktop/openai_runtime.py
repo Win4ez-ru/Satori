@@ -13,13 +13,13 @@ import io
 import json
 import os
 import stat
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from importlib.resources import files
 from pathlib import Path
 from threading import Condition
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Literal, Self
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from dotenv import dotenv_values
@@ -30,12 +30,11 @@ from satori.config import Settings
 from satori.desktop.mobile_gateway.private_store import _ACLGuard
 from satori.infrastructure.providers.openai_http import OpenAIHttpClient, OpenAITransportError
 from satori.infrastructure.providers.openai_structured import OpenAIStructuredTransport
-from satori.server.budget import BudgetedOpenAITransport, PriceAssumptions
-from satori.server.openai_runtime import (
-    OPENAI_ROLES,
-    budget_model_for_role,
-    build_openai_providers,
-    build_openai_settings,
+from satori.server.budget import PriceAssumptions
+from satori.server.openai_runtime import build_openai_settings
+from satori.server.provider_attestation import (
+    OpenAIProviderAttestation,
+    build_budgeted_openai_providers,
 )
 from satori.server.usage import UsageLedger
 
@@ -419,6 +418,7 @@ class DesktopOpenAIRuntime:
         self._config: DesktopOpenAIConfig | None = None
         self.settings: Settings | None = None
         self.providers: DesktopProviders | None = None
+        self.provider_attestation: OpenAIProviderAttestation | None = None
         self._closed = False
         self._closing = False
         self._condition = Condition()
@@ -439,22 +439,19 @@ class DesktopOpenAIRuntime:
             self._ledger = UsageLedger(self.data_directory / USAGE_NAME, clock=self._clock)
             self._ledger.configure_period(config.budget_period, config.cap_micro_rub)
             self._client = self._factory(settings.openai_base_url, key.get_secret_value())
-            transports = {
-                role: _OwnedRoleTransport(
-                    self,
-                    BudgetedOpenAITransport(
-                        self._client,
-                        self._ledger,
-                        role,
-                        config.prices(),
-                        clock=self._clock,
-                        model=budget_model_for_role(settings, role),
-                    ),
-                )
-                for role in OPENAI_ROLES
-            }
-            providers = build_openai_providers(settings, transports)
+            providers, attestation = build_budgeted_openai_providers(
+                self.data_directory,
+                settings,
+                self._client,
+                self._ledger,
+                config.prices(),
+                clock=self._clock,
+                require_live=self._require_live,
+                on_enter=self._enter_call,
+                on_exit=self._leave_call,
+            )
             self._config, self.settings, self.providers = config, settings, providers
+            self.provider_attestation = attestation
             return self
         except Exception:
             self.close()
@@ -476,9 +473,11 @@ class DesktopOpenAIRuntime:
             return {"owned_openai_runtime": False, "supports_source_answers": False}
         snapshot = self._ledger.snapshot(self._config.budget_period)
         active = (
-            not self._closing
-            and self._config.budget_period == self._clock().strftime("%Y-%m")
-            and self._config.reviewed_at <= self._clock() < self._config.expires_at
+            self.provider_attestation is not None
+            and self.settings is not None
+            and self.provider_attestation.supports(
+                self.data_directory, self.settings, self.providers
+            )
         )
         return {
             "owned_openai_runtime": True,
@@ -494,6 +493,11 @@ class DesktopOpenAIRuntime:
             if self._closed or self._closing or self.settings is None or self.providers is None:
                 raise OpenAITransportError("desktop_runtime_closing")
             self._active_calls += 1
+
+    def _require_live(self) -> None:
+        with self._condition:
+            if self._closed or self._closing:
+                raise OpenAITransportError("desktop_runtime_closing")
 
     def _leave_call(self) -> None:
         with self._condition:
@@ -527,6 +531,8 @@ class DesktopOpenAIRuntime:
             if self._active_calls:
                 raise DesktopOpenAIRuntimeError("runtime_still_draining")
             self._closed = True
+        if self.provider_attestation is not None:
+            self.provider_attestation.retire()
         try:
             close = getattr(self._client, "close", None)
             if callable(close):
@@ -536,30 +542,3 @@ class DesktopOpenAIRuntime:
                 self._ledger.close()
             self._client = self._ledger = None
             self.settings = self.providers = None
-
-
-class _OwnedRoleTransport:
-    """Track the entire existing budget transport, not just the HTTP socket call."""
-
-    def __init__(self, owner: DesktopOpenAIRuntime, budgeted: BudgetedOpenAITransport) -> None:
-        self._owner, self._budgeted = owner, budgeted
-
-    def post_json(
-        self,
-        path: str,
-        payload: Mapping[str, Any],
-        *,
-        timeout_seconds: float,
-        max_response_bytes: int,
-    ) -> bytes:
-        self._owner._enter_call()
-        try:
-            return self._budgeted.post_json(
-                path,
-                payload,
-                timeout_seconds=timeout_seconds,
-                max_response_bytes=max_response_bytes,
-            )
-        finally:
-            # This runs only after budget settlement/UNKNOWN bookkeeping finishes.
-            self._owner._leave_call()

@@ -120,3 +120,18 @@ Open implementation choices are tracked in `../open-questions.md`; do not create
 - [ADR-0108](0108-conversational-calendar-command-authority.md) — accepted direct simple Calendar command authority, natural clarification and verified-only success; supersedes repeated form/read/write UI confirmation only.
 
 - [ADR-0109](0109-explicit-gmail-mailbox-search.md) — accepted explicit foreground search across connected Gmail without prior message selection; body-read grants, session-only custody and source exclusion remain.
+
+## Единая рабочая версия
+
+Нумерация решений отдельных рабочих копий пересекалась. Для решений 0116–0118
+используйте полные ссылки. Решения экспериментальной ветки компаньона остаются в ней.
+
+- [ADR-0116 — Conversational busy-call messages](0116-conversational-busy-call.md)
+- [ADR-0117 — Private call inbox for the local Desktop profile](0117-private-call-inbox.md)
+- [ADR-0118. Shared Telegram agreements in ordinary chat](0118-telegram-agreements-and-calendar.md)
+- [ADR-0119. Имена контактов Telegram](0119-telegram-contact-aliases.md)
+- [ADR-0120. Изменения согласованной встречи в Telegram](0120-meeting-changes-from-telegram.md)
+- [ADR-0121. Обычный чат iPhone и выбранные календари на отдельном хосте](0121-portable-mobile-calendar-and-private-operator.md)
+- [ADR 0122. Стабильная привязка тома для профиля macOS](0122-stable-macos-volume-binding.md)
+- [ADR-0123. Наблюдение за новыми договорённостями в выбранном личном чате](0123-session-meeting-watch.md)
+- [Мобильная ADR-0116. Защищённый вход iPhone](mobile/0116-personal-iphone-mutual-tls.md)

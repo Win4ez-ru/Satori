@@ -34,6 +34,10 @@ from satori.application.assistant.dialogue_tools import (
     CalendarDialogueDenied,
     CalendarDialogueSession,
 )
+from satori.application.assistant.meeting_calendar import (
+    MeetingCalendarCheck,
+    meeting_calendar_summary,
+)
 
 
 class CalendarDialogueTests(unittest.TestCase):
@@ -220,6 +224,46 @@ class CalendarDialogueTests(unittest.TestCase):
         assert answer.receipt.status == "empty"
         assert answer.unoccupied == (answer.proposal.window,)
 
+    def test_meeting_agenda_checks_all_day_and_ignores_cancelled_events(self) -> None:
+        agenda = self.proposal("agenda")
+        meeting = MeetingCalendarCheck(agenda.day, agenda.timezone, time(10, 30))
+        all_day = CalendarOccurrence(
+            source=self.source,
+            event_id="all-day",
+            occurrence_id="first",
+            title="PUBLIC HOLIDAY",
+            all_day_start=agenda.day - timedelta(days=1),
+            all_day_end=agenda.day + timedelta(days=1),
+            timezone=agenda.timezone,
+        )
+        cancelled = self.event(title="CANCELLED", status="cancelled")
+        conflict = meeting_calendar_summary(self.accept((cancelled, all_day), agenda), meeting)
+        assert all_day.title in conflict
+        assert cancelled.title not in conflict
+        assert "Добавить встречу?" not in conflict
+        clear = meeting_calendar_summary(
+            self.accept((cancelled,), self.proposal("agenda")), meeting
+        )
+        assert "пересечений в выбранных календарях нет" in clear
+        assert cancelled.title not in clear
+
+    def test_meeting_no_offer_outside_observed_window_or_on_partial_reads(self) -> None:
+        agenda = self.proposal("agenda")
+        outside = MeetingCalendarCheck(agenda.day, agenda.timezone, time(19))
+        inside = MeetingCalendarCheck(agenda.day, agenda.timezone, time(15))
+        empty = self.accept(proposal=agenda)
+        partial = self.accept(
+            (self.event(),), self.proposal("agenda"), status="partial", reason="limit_reached"
+        )
+        denied = self.accept(
+            proposal=self.proposal("agenda"), status="unavailable", reason="provider_unavailable"
+        )
+        for receipt, check in ((empty, outside), (partial, inside), (denied, inside)):
+            body = meeting_calendar_summary(receipt, check)
+            assert body
+            assert "пересечений в выбранных календарях нет" not in body
+            assert "Добавить встречу?" not in body
+
     def test_multiday_all_day_blocks_whole_window(self) -> None:
         event = CalendarOccurrence(
             source=self.source,
@@ -392,7 +436,8 @@ class CalendarDialogueTests(unittest.TestCase):
         for day, zone in (
             (date(2011, 12, 30), "Pacific/Apia"),
             (date(2018, 11, 4), "America/Sao_Paulo"),
-            (date(2026, 11, 1), "America/Havana"),
+            # Use an observed historical fallback, not a projected DST recurrence.
+            (date(2015, 11, 1), "America/Havana"),
         ):
             with self.subTest(day=day, zone=zone), pytest.raises(ValidationError):
                 self.proposal(day=day, zone=zone)

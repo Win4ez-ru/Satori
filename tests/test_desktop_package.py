@@ -112,6 +112,43 @@ def test_resource_allowlist_excludes_profile_secrets_and_tests(repository: Path)
     ) in collected
 
 
+def test_specification_excludes_conflict_copies_from_frozen_modules(repository: Path) -> None:
+    desktop = repository / "src" / "satori" / "desktop"
+    for relative in (
+        "ui.py",
+        "ui 2.py",
+        "ui.old.py",
+        "native_helpers/__init__.py",
+        "native_helpers/reader.py",
+        "native_helpers 2/__init__.py",
+        "native_helpers 2/reader.py",
+    ):
+        source = desktop / relative
+        source.parent.mkdir(exist_ok=True)
+        source.write_text("", encoding="utf-8")
+
+    spec = ast.parse(package._specification(repository, repository / "entry.py"))
+    analysis = next(
+        node
+        for node in ast.walk(spec)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "Analysis"
+    )
+    hidden: list[str] = ast.literal_eval(
+        next(k.value for k in analysis.keywords if k.arg == "hiddenimports")
+    )
+    assert "satori.desktop.ui" in hidden
+    assert "satori.desktop.native_helpers" in hidden
+    assert "satori.desktop.native_helpers.reader" in hidden
+    assert "satori.desktop.__main__" in hidden
+    assert "sqlalchemy.dialects.sqlite.pysqlite" in hidden
+    assert "satori.desktop.ui 2" not in hidden
+    assert "satori.desktop.ui.old" not in hidden
+    assert "satori.desktop.native_helpers 2" not in hidden
+    assert "satori.desktop.native_helpers 2.reader" not in hidden
+
+
 def test_specification_is_valid_python_with_quoted_paths(repository: Path, tmp_path: Path) -> None:
     specification = package._specification(repository, tmp_path / "entry 'quoted'.py")
     ast.parse(specification)

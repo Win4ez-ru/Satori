@@ -5,10 +5,9 @@
 import math
 import re
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import date, time
 from typing import Literal
 from uuid import UUID
-from zoneinfo import ZoneInfo
 
 from satori.application.assistant.calendar_chat_fields import (
     QUOTED,
@@ -20,7 +19,9 @@ from satori.application.assistant.calendar_chat_fields import (
 from satori.application.assistant.calendar_chat_lexing import (
     calendar_clock_spans,
     calendar_date_spans,
+    calendar_duration_until,
     parse_calendar_clock,
+    parse_calendar_duration,
     resolve_calendar_day,
 )
 
@@ -128,22 +129,6 @@ def _updated(pending: CalendarPendingClarification, **changes: object) -> Calend
     )
 
 
-def _duration(text: str) -> int | None:
-    value = re.sub(r"\s+", " ", text.casefold()).strip()
-    value = re.sub(r"^на\s*", "", value)
-    if value in {"час", "один час"}:
-        return 60
-    if value == "полчаса":
-        return 30
-    if value in {"полтора часа", "полторачаса"}:
-        return 90
-    match = re.fullmatch(r"(\d{1,3})\s*(мин(?:ут(?:у|ы)?)?|час(?:а|ов)?)", value)
-    if match is not None:
-        amount = int(match[1]) * (60 if match[2].startswith("час") else 1)
-        return amount if 5 <= amount <= 720 else None
-    return None
-
-
 def _clock(text: str) -> tuple[int, int, bool] | None:
     return parse_calendar_clock(text)
 
@@ -189,7 +174,7 @@ def _day_correction(
         residual = residual[: span.start] + " " + residual[span.end :]
     residual = re.sub(r"[\s,.!?;—-]+", " ", residual).strip(" :").casefold()
     related = related or _DATE_CORRECTION.match(text.strip()) is not None
-    literal_duration = _duration(residual)
+    literal_duration = parse_calendar_duration(residual)
     literal_end = re.fullmatch(r"до\s*(.+)", residual, re.IGNORECASE)
     plain_date = (
         not residual
@@ -242,19 +227,7 @@ def _day_correction(
 def _elapsed(fields: CalendarChatFields, end: str, timezone: str) -> int | None:
     try:
         day = date.fromisoformat(fields.day)
-        zone = ZoneInfo(timezone)
-        start = time.fromisoformat(fields.starts_at)
-        finish = time.fromisoformat(end)
-        values = [datetime.combine(day, clock, zone) for clock in (start, finish)]
-        for value in values:
-            if (
-                value.astimezone(UTC).astimezone(zone).replace(tzinfo=None)
-                != value.replace(tzinfo=None)
-                or value.replace(fold=1).utcoffset() != value.utcoffset()
-            ):
-                return None
-        minutes = int((values[1].astimezone(UTC) - values[0].astimezone(UTC)).total_seconds() // 60)
-        return minutes if 5 <= minutes <= 720 else None
+        return calendar_duration_until(day, time.fromisoformat(fields.starts_at), end, timezone)
     except (ValueError, KeyError, OverflowError):
         return None
 
@@ -358,7 +331,7 @@ def calendar_chat_followup(
     waiting = pending.waiting_for
     explicit_duration = re.match(r"^на(?=\s|пол|\d)", value, re.IGNORECASE)
     if explicit_duration is not None and waiting not in {"duration", "end", "ends_at"}:
-        duration = _duration(value)
+        duration = parse_calendar_duration(value)
         if duration is not None:
             return _updated(
                 pending,
@@ -394,7 +367,7 @@ def calendar_chat_followup(
     elif re.match(r"^(?:назови|название|назовём|назовем)\b", value, re.IGNORECASE):
         waiting = "title"
     if waiting in {"duration", "end", "ends_at"}:
-        duration = _duration(value)
+        duration = parse_calendar_duration(value)
         if duration is not None:
             return _updated(
                 pending,

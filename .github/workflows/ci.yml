@@ -13,9 +13,13 @@ permissions:
   contents: read
 
 jobs:
-  quality:
+  macos:
     runs-on: macos-26
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     env:
       QT_QPA_PLATFORM: offscreen
       HF_HUB_OFFLINE: "1"
@@ -43,21 +47,119 @@ jobs:
           echo "SATORI_SOURCE_POLICY_DIRECTORY=${RUNNER_TEMP}/satori-source-policy" >> "$GITHUB_ENV"
 
       - name: Check formatting
+        if: matrix.shard == 0
         run: uv run --no-sync ruff format --check .
 
       - name: Lint
+        if: matrix.shard == 0
         run: uv run --no-sync ruff check .
 
       - name: Type-check
+        if: matrix.shard == 0
         run: uv run --no-sync mypy src tests
 
       - name: Test
-        # Keep native audio and the Qt suite in separate Python processes.
-        run: |
-          uv run --no-sync pytest --ignore=tests/test_voice_engines.py
-          uv run --no-sync pytest tests/test_voice_engines.py
+        run: uv run --no-sync python .github/pytest_shard.py ${{ matrix.shard }} ${{ strategy.job-total }} --ignore=tests/test_voice_engines.py
+
+      - name: Test native voice in a separate process
+        if: matrix.shard == 0
+        run: uv run --no-sync pytest tests/test_voice_engines.py
 
       - name: Migrate and bootstrap an isolated database
+        if: matrix.shard == 0
         run: |
           uv run --no-sync alembic upgrade head
           uv run --no-sync satori bootstrap
+
+  platforms:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      QT_QPA_PLATFORM: offscreen
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      SATORI_ENVIRONMENT: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install uv
+      - run: uv sync --frozen --all-groups --no-editable --reinstall-package satori-core
+      - name: Run the Swift packages
+        run: swift test --package-path clients/ios --scratch-path "$RUNNER_TEMP/swift"
+      - name: Check calendar and photo models without native access
+        run: |
+          bash clients/ios/scripts/check-calendar-coordinator.sh
+          bash clients/ios/scripts/check-photo-model.sh "$RUNNER_TEMP/photo-model"
+      - name: Run iOS app tests including recovery after a lost meeting response
+        run: |
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for runtime, rows in devices.items() if ".iOS-" in runtime
+                     for d in rows if "iPhone" in d.get("deviceTypeIdentifier", "")))')
+          xcodebuild test -project clients/ios/Satori.xcodeproj -scheme Satori \
+            -destination "platform=iOS Simulator,id=$device" -only-testing:SatoriTests \
+            -parallel-testing-enabled NO -derivedDataPath "$RUNNER_TEMP/AppTests" -quiet
+      - name: Test clean simulator build, HTTPS, meeting flow and server packaging
+        run: |
+          uv run --no-sync --with cryptography==46.0.3 python -m pytest deployment/source-trial deployment/mobile-linux
+      - name: Package and check the local Mac client
+        run: |
+          uv pip install --python .venv/bin/python pyinstaller==6.22.3
+          .venv/bin/python -m satori.desktop.package --repository-directory "$PWD" --destination "$RUNNER_TEMP/Satori.app"
+          python deployment/macos/check_bundle.py "$RUNNER_TEMP/Satori.app"
+          "$RUNNER_TEMP/Satori.app/Contents/Resources/places-native/SatoriPlaces" --self-test
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Rebuild from the same revision offline
+        run: |
+          python deployment/mobile-linux/build_release.py . "$RUNNER_TEMP/wheels" "$RUNNER_TEMP/server.tar.gz" --download
+          python deployment/mobile-linux/build_release.py . "$RUNNER_TEMP/wheels" "$RUNNER_TEMP/repeat.tar.gz"
+          cmp "$RUNNER_TEMP/server.tar.gz" "$RUNNER_TEMP/repeat.tar.gz"
+      - name: Verify the extracted service without a real account
+        run: |
+          cd "$RUNNER_TEMP"
+          tar -xzf server.tar.gz
+          cd satori-mobile
+          sha256sum -c SHA256SUMS --quiet
+          trial="$GITHUB_WORKSPACE/deployment/source-trial"
+          mkdir "$RUNNER_TEMP/trial"
+          cp "$trial"/core-*.sha256 "$trial/core-added.txt" "$RUNNER_TEMP/trial/"
+          (
+            cd "$RUNNER_TEMP/trial"
+            while read -r hash file; do
+              install -D -m 0644 "$GITHUB_WORKSPACE/$file" "overlay/$file"
+            done < core-overlay.sha256
+            python -I -B "$trial/stage_core.py" "$RUNNER_TEMP/satori-mobile/code" prepared
+            diff -r "$RUNNER_TEMP/satori-mobile/code" prepared
+          )
+          python -m venv --without-pip "$RUNNER_TEMP/runtime"
+          runtime="$RUNNER_TEMP/runtime/bin/python"
+          pip=bootstrap/pip-26.1.2-py3-none-any.whl/pip
+          "$runtime" -I -B "$pip" --isolated install --no-index --no-deps --require-hashes -r requirements-linux.txt
+          "$runtime" -I -B "$pip" --isolated check
+          "$runtime" -B smoke.py --repository "$PWD/code"
+
+  quality:
+    needs: [macos, platforms, linux]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all platform and core checks
+        env:
+          MACOS_RESULT: ${{ needs.macos.result }}
+          PLATFORMS_RESULT: ${{ needs.platforms.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+        run: |
+          test "$MACOS_RESULT" = success
+          test "$PLATFORMS_RESULT" = success
+          test "$LINUX_RESULT" = success

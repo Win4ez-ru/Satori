@@ -34,6 +34,7 @@ ERROR_CODES = frozenset(
     }
 )
 DEFAULT_CAPABILITIES = frozenset({"status", "chat", "history", "reminders"})
+SUPPORTED_CAPABILITIES = DEFAULT_CAPABILITIES | {"source.calendar", "source.telegram"}
 
 
 class GatewayFault(Exception):
@@ -74,6 +75,7 @@ class BridgeCall:
     deadline_monotonic: float
     dispatch_guard: Callable[[], None] = field(repr=False, compare=False)
     preflight_guard: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    live_guard: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,8 @@ class BridgeResult:
     device_id: str
     data: Mapping[str, object] | None = field(default=None, repr=False)
     error_code: str | None = None
+    result_guard: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    guarded_result: bool = False
 
 
 class CoreBridge(Protocol):
@@ -98,6 +102,13 @@ class CoreBridge(Protocol):
     Immediately before writing to the owned worker, including after any Qt queue wait,
     the adapter must call dispatch_guard. A callback is correlated, terminal and at
     most once. Reconcile is read-only.
+
+    A portable read operation may use live_guard repeatedly before and after its
+    one-use dispatch. This checks the exact active flight and current device admission
+    without consuming or renewing dispatch authority. A guarded result retains an
+    independent result_guard through cache delivery. The broker calls it outside its
+    lock so a loop-owned source can marshal validation onto its originating loop; it
+    must not depend on the completed flight or renew any authority.
 
     A staged read-only open-session preflight may use the repeatable preflight_guard
     without consuming the one-use effect permit. Missing preflight_guard denies that

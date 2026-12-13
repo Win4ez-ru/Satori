@@ -36,6 +36,7 @@ class GatewayConfig:
     advertised_host: str = "127.0.0.1"
     port: int = 8766
     lan_enabled: bool = False
+    forwarded_port: int | None = None
 
 
 @dataclass(frozen=True)
@@ -95,7 +96,8 @@ class _BoundedTCPServer(socketserver.TCPServer):
     def _connection(self, request: socket.socket, peer: object) -> None:
         secure: ssl.SSLSocket | None = None
         try:
-            request.settimeout(3)
+            # The public mobile path may retransmit a segment of the initial TLS handshake.
+            request.settimeout(12 if self.owner.config.forwarded_port is not None else 3)
             context = self.owner._context
             if context is None:
                 return
@@ -176,13 +178,20 @@ class GatewayServer:
             raise GatewayFault("invalid_request")
         if self.identity is None or self.identity.host != endpoint:
             raise GatewayFault("profile_changed", 409)
+        if self.config.forwarded_port is not None and (
+            host != "127.0.0.1"
+            or self.config.forwarded_port != 443
+            or self.identity.client_ca is None
+        ):
+            raise GatewayFault("forbidden", 403)
         self._context = self.identity.server_context()
         server: _BoundedTCPServer | None = None
         try:
             server = _BoundedTCPServer(self, host, self.config.port)
             port = int(server.server_address[1])
-            self._expected_host = authority(endpoint, port)
-            self.auth.set_transport(self.identity.transport_id(port))
+            advertised_port = self.config.forwarded_port or port
+            self._expected_host = authority(endpoint, advertised_port)
+            self.auth.set_transport(self.identity.transport_id(advertised_port))
             self._server = server
             self._thread = threading.Thread(
                 target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True

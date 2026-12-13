@@ -27,6 +27,16 @@ _REPLY_QUESTION = re.compile(
     r"(?:что|кто)\s+(?:мне\s+)?(?:написал[аи]?|написали|ответил[аи]?|ответили)|"
     r"кто\s+(?:мне\s+)?звонил)\b"
 )
+_ANONYMOUS_SENDER = r"кто-(?:нибудь|то|либо)"
+_DID_REPLY = r"(?:ответил[аи]?|написал[аи]?)"
+_COLLOQUIAL_REPLY_QUESTION = re.compile(
+    rf"^(?:(?:а|и|ну)[,\s]+)?(?:"
+    rf"мне\s+{_ANONYMOUS_SENDER}\s+{_DID_REPLY}|"
+    rf"{_ANONYMOUS_SENDER}\s+{_DID_REPLY}\s+мне)\b"
+)
+_INTERVIEW_REPLY_CONTEXT = re.compile(
+    r"\bпо\s+(?:(?:последнему|вчерашнему)\s+)?(?:собесу|собеседованию|интервью)\b"
+)
 _WRITE = re.compile(
     r"\b(?:отправь|отправить|ответь|позвони|напиши|напомни|добавь|внеси|"
     r"создай|поставь|удали|перешли)\b"
@@ -97,6 +107,21 @@ _INCOMING_CONTACT_INVERTED = re.compile(
     rf"{_INCOMING_LEAD}(?:{_INCOMING_MODIFIER}\s+){{0,3}}{_INCOMING_VERB}"
     rf"(?:\s+(?:ли|{_INCOMING_MODIFIER})){{0,4}}\s+{_CONTACT}"
     rf"(?:\s+{_INCOMING_MODIFIER}){{0,3}}{_INCOMING_END}",
+    re.IGNORECASE,
+)
+# A two-sided history read requires a direct owner question about a shared agreement.
+# Keep the supplied name literal: a declined name is never silently rewritten as a contact.
+_AGREEMENT_NAME = r"@[a-zA-Z0-9_]{5,32}|«[^«»\r\n]{1,160}»|[\w’'-]+(?: [\w’'-]+){0,3}?"
+_AGREEMENT_DAY = (
+    r"(?: на (?:понедельник|вторник|среду|четверг|пятницу|субботу|воскресенье|сегодня|завтра))?"
+    r"(?: в (?:[01]?\d|2[0-3])(?::[0-5]\d)?)?"
+)
+_AGREEMENT = re.compile(
+    rf"{_INCOMING_LEAD}(?:(?:о ч[её]м|на что) мы "
+    rf"(?:с (?P<before>{_AGREEMENT_NAME}) договорились|договорились с (?P<after>{_AGREEMENT_NAME}))"
+    rf"{_AGREEMENT_DAY}(?: {_SOURCE_LOCATION})?|"
+    rf"о ч[её]м мы договорились{_AGREEMENT_DAY}(?:[.?,] +собеседник:|[, ]+в чате) "
+    rf"(?P<label>{_AGREEMENT_NAME}))[?!.]?$",
     re.IGNORECASE,
 )
 _NONCONTACT_WORDS = frozenset(
@@ -231,6 +256,26 @@ def named_incoming_contact(text: str) -> str | None:
     return contact
 
 
+def normalized_literal(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFC", value).casefold().split())
+
+
+def named_agreement_contact(text: str) -> str | None:
+    """Identify the participant only in a direct question about a mutual agreement."""
+    if len(text) > 512 or any(unicodedata.category(c)[0] == "C" for c in text):
+        return None
+    owner_text = _OWNER_LEAD.sub("", text.strip(), count=1)
+    match = _AGREEMENT.fullmatch(owner_text)
+    if match is None:
+        return None
+    contact = next(value for value in match.groupdict().values() if value is not None)
+    if contact.startswith("«"):
+        return contact[1:-1].strip() or None
+    if set(contact.casefold().split()) & (_NONCONTACT_WORDS | {"и", "или", "на", "в", "без"}):
+        return None
+    return contact
+
+
 def source_only_followup(text: str) -> Literal["mail", "telegram"] | None:
     """Recognize a source selection without adding a target or other instruction."""
     if len(text) > 160 or any(unicodedata.category(c) in {"Cc", "Cf", "Cs"} for c in text):
@@ -289,12 +334,20 @@ def parse_source_answer_intent(
         return None
     owner_read = _owner_read_request(owner_text)
     scope = _scope_text(normalized)
+    mail, telegram = _message_scopes(scope)
+    colloquial_reply_question = (
+        owner_text.endswith("?")
+        and _COLLOQUIAL_REPLY_QUESTION.match(owner_text) is not None
+        and (mail or telegram or _INTERVIEW_REPLY_CONTEXT.search(scope) is not None)
+    )
     source_question = (_SOURCE.search(scope) or _TELEGRAM_SCOPE.search(scope)) and (
         owner_read or _REPLY_QUESTION.match(owner_text) or _SOURCE_QUESTION.match(owner_text)
     )
     reply_question = (
         _REPLY_QUESTION.match(owner_text) is not None
+        or colloquial_reply_question
         or named_incoming_contact(original) is not None
+        or named_agreement_contact(original) is not None
     )
     if (
         not source_question
@@ -310,7 +363,6 @@ def parse_source_answer_intent(
             timezone=timezone,
             clarification="Сократи запрос, пожалуйста: что именно ищем в сообщениях?",
         )
-    mail, telegram = _message_scopes(scope)
     source: Literal["mail", "telegram"] | None = (
         "mail" if mail and not telegram else "telegram" if telegram and not mail else None
     )
@@ -388,11 +440,14 @@ def is_source_answer_followup_question(text: str) -> bool:
     value = re.sub(r"^(?:(?:а|и|ну|тогда)[,\s]+){1,2}", "", value).rstrip("?!. ")
     if _WRITE.search(value) or _DENY.search(value):
         return False
+    if value in {"он согласился", "она согласилась"}:
+        return text.rstrip().endswith("?")
     return (
         re.fullmatch(
             r"(?:когда|во сколько|где|какой адрес|какая дата|какое время|"
             r"когда (?:собес|собеседование|интервью|созвон)|"
             r"что (?:они |мне |именно )?(?:написали|ответили|предлагают)|"
+            r"что (?:он сказал|она сказала)|"
             r"какие условия|что там (?:написано|сказано)|покажи подробнее|"
             r"расскажи подробнее|что значит (?:это письмо|это сообщение))",
             value,

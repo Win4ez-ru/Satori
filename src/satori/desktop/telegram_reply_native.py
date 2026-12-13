@@ -29,11 +29,14 @@ from satori.application.assistant.telegram_reply_contracts import (
     ReplyDraft,
     SelectedReplyScope,
 )
+from satori.desktop.meeting_watch import NativeMeetingWatch
+from satori.desktop.telegram_alias_native import manage_alias
 from satori.desktop.telegram_task_native import (
     TASK_NATIVE_FUNCTIONS,
     TASK_SEARCH_FUNCTIONS,
     TelegramTaskExtension,
 )
+from satori.infrastructure.telegram_contacts.aliases import TelegramContactAliases
 from satori.infrastructure.telegram_reply.journal import SQLiteReplyJournal
 from satori.infrastructure.telegram_reply.tdlib import NativeReplyBinding, TDLibReplyAdapter
 
@@ -410,6 +413,7 @@ def build_reply_engine(
 ) -> Any:
     """Build one versioned engine without starting/loading its native client."""
     base, native_base = legacy["Engine"], legacy["NativeClient"]
+    aliases = TelegramContactAliases(session_root.parent, principal.profile_id)
     extension_box: list[ReplyEngineExtension] = []
     task_box: list[TelegramTaskExtension] = []
 
@@ -473,6 +477,15 @@ def build_reply_engine(
 
     def dispatch(self: Any, command: Any) -> None:
         extension = extension_box[0]
+        if type(command) is dict and command.get("v") == 6:
+            self.meeting_watch.command(command)
+            return
+        if type(command) is dict and type(command.get("v")) is int and command.get("v") == 4:
+            try:
+                manage_alias(self, aliases, command)
+            except (ValueError, OSError):
+                raise legacy["Rejected"]("INPUT_REJECTED") from None
+            return
         if type(command) is dict and type(command.get("v")) is int and command.get("v") == 3:
             try:
                 task_box[0].command(command)
@@ -489,17 +502,20 @@ def build_reply_engine(
             base.command(self, command)
 
     def update(self: Any, event: dict[str, Any]) -> None:
+        self.meeting_watch.observe(event)
         task_box[0].observe(event)
         if not extension_box[0].observe(event):
             base._update(self, event)
 
     def close(self: Any, *args: Any, **kwargs: Any) -> None:
+        self.meeting_watch.stop(notify=False)
         task_box[0].invalidate()
         extension_box[0].close()
         base.close(self, *args, **kwargs)
 
     def tick(self: Any, *, allow_maintenance: bool = True) -> None:
         if task_box:
+            self.meeting_watch.tick()
             task_box[0].expire()
         base.tick(self, allow_maintenance=allow_maintenance)
 
@@ -513,8 +529,9 @@ def build_reply_engine(
     )
     extension = ReplyEngineExtension(engine, legacy, principal, generation, journal_path)
     extension_box.append(extension)
+    engine.meeting_watch = NativeMeetingWatch(engine)
     engine.reply_extension = extension
-    task = TelegramTaskExtension(engine, principal, generation)
+    task = TelegramTaskExtension(engine, principal, generation, aliases=aliases)
     task_box.append(task)
     engine.task_extension = task
     return engine

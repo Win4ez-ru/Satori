@@ -258,6 +258,7 @@ class GetEpisodicMemories:
         scope: MemoryScope | None = None,
         interaction_id: str | None = None,
         include_archived: bool = False,
+        recent_limit: int | None = None,
     ) -> tuple[EpisodicMemory, ...]:
         """Load durable episodes without performing semantic retrieval."""
 
@@ -266,4 +267,5 @@ class GetEpisodicMemories:
                 scope=scope or self.scope_provider(),
                 interaction_id=interaction_id,
                 include_archived=include_archived,
+                recent_limit=recent_limit,
             )

@@ -132,6 +132,7 @@ class CalendarActionOwner:
         *,
         scope: CalendarActionScope,
         catalog: CalendarActionCatalog,
+        renew_unclaimed: bool = False,
     ) -> CalendarActionRecord:
         command = CalendarCreateInput.model_validate(command)
         scope = CalendarActionScope.model_validate(scope)
@@ -144,7 +145,8 @@ class CalendarActionOwner:
         if existing is not None:
             if existing.proposal.command != command:
                 raise CalendarActionError("calendar_action_request_conflict")
-            return existing
+            if not renew_unclaimed or existing.attempt is not None:
+                return existing
         if not now < command.starts_at <= now + MAX_CALENDAR_EVENT_HORIZON:
             raise CalendarActionError("calendar_action_time_invalid")
         resource = scope.model_dump(mode="json", exclude={"session_id", "generation"})
@@ -171,9 +173,15 @@ class CalendarActionOwner:
             json.dumps(material | {"review_digest": calendar_action_digest(material)})
         )
         record = CalendarActionRecord(
-            revision=1, proposal=proposal, state="proposed", updated_at=now
+            revision=existing.revision + 1 if existing else 1,
+            proposal=proposal,
+            state="proposed",
+            updated_at=now,
         )
-        self.store.insert(record)
+        if existing is None:
+            self.store.insert(record)
+        else:
+            self.store.repropose_unclaimed(record, expected_revision=existing.revision)
         return record
 
     def approve(

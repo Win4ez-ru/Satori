@@ -15,7 +15,12 @@ from satori.core.episode import EpisodeFormationProviderResponse, EpisodeFormati
 from satori.desktop.backend import DesktopBackend, DesktopProviders
 from satori.desktop.voice.expression import VoiceDelivery
 from satori.desktop.worker import WorkerRequest, run_worker
+from satori.domain.conversation_history import ConversationInteraction
 from satori.domain.source_policy import SourcePolicyError
+from satori.infrastructure.persistence.models.conversation import ConversationInteractionRow
+from satori.infrastructure.persistence.repositories.conversation import (
+    SQLAlchemyConversationHistoryRepository,
+)
 from satori.infrastructure.providers.ollama_http import OllamaHttpClient
 from tests.fakes import FakeConversationProvider, FakeEpisodeFormationProvider
 from tests.test_conversation import skip_episode_provider, success_response
@@ -259,12 +264,36 @@ def test_scoped_history_keeps_sidebar_and_filters_before_delivery_cap(
             await backend.send("Привет", "old-session-request")
             new_session = str(backend.new_session()["session_id"])
             await backend.send("Привет", "new-session-request")
+            mapped: list[str] = []
+            original = SQLAlchemyConversationHistoryRepository._map_interaction
+
+            def track_read(
+                repo: SQLAlchemyConversationHistoryRepository, row: ConversationInteractionRow
+            ) -> ConversationInteraction:
+                mapped.append(row.client_request_id)
+                return original(repo, row)
+
+            monkeypatch.setattr(
+                SQLAlchemyConversationHistoryRepository, "_map_interaction", track_read
+            )
             global_history = backend.history()
+            assert mapped == ["new-session-request"]
+            mapped.clear()
             assert global_history["truncated"] is True
             all_items = global_history["interactions"]
             assert isinstance(all_items, list)
             assert all_items[0]["session_id"] == new_session
             selected = backend.history(old_session)
+            assert mapped == ["old-session-request"]
+            mapped.clear()
+            backend.resume_session(old_session)
+            assert not mapped
+            assert backend.request_status(old_session, "new-session-request")["state"] == "unknown"
+            assert not mapped
+            assert (
+                backend.request_status(old_session, "old-session-request")["state"] == "completed"
+            )
+            assert mapped == ["old-session-request"]
             sessions = selected["sessions"]
             items = selected["interactions"]
             assert isinstance(sessions, list)

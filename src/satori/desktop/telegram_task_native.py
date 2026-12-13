@@ -17,11 +17,19 @@ from satori.application.assistant.source_answer_contracts import (
     SourceTaskRequest,
     SourceTaskSnapshot,
 )
+from satori.application.assistant.source_answer_intake import (
+    named_incoming_contact,
+    normalized_literal,
+)
 from satori.application.assistant.source_task_reads import (
+    SOURCE_TASK_REFINEMENT,
     clip_utf8,
+    task_agreement_contact,
     task_search_admission,
     task_snapshot,
 )
+from satori.desktop.telegram_authorship import directly_authored
+from satori.infrastructure.telegram_contacts.aliases import TelegramContactAliases
 
 TASK_SEARCH_FUNCTIONS = frozenset({"searchMessages", "searchChatsOnServer"})
 TASK_NATIVE_FUNCTIONS = TASK_SEARCH_FUNCTIONS | {"getChat", "getUser", "getChatHistory"}
@@ -35,6 +43,7 @@ class _PrivateChat:
     title: str
     peer_id: int
     title_changed: bool
+    snapshot_index: int
     handle_matches: bool = False
 
 
@@ -45,7 +54,15 @@ def _name_key(name: str) -> str:
 class TelegramTaskExtension:
     """RAM-only query authority. It never invents a source-tab selection or viewport."""
 
-    def __init__(self, engine: Any, principal: Any, generation: int) -> None:
+    def __init__(
+        self,
+        engine: Any,
+        principal: Any,
+        generation: int,
+        *,
+        aliases: TelegramContactAliases | None = None,
+    ) -> None:
+        self.aliases = aliases
         self.engine, self.principal, self.generation = engine, principal, generation
         self.native_guard: Any = None
         self.request: SourceTaskRequest | None = None
@@ -256,7 +273,7 @@ class TelegramTaskExtension:
                 ):
                     raise ValueError("telegram_task_source_invalid")
                 handle_matches = any(name.casefold() == handle for name in active)
-        cache[chat_id] = _PrivateChat(plain_title, peer, changed, handle_matches)
+        cache[chat_id] = _PrivateChat(plain_title, peer, changed, len(cache) + 1, handle_matches)
         return cache[chat_id]
 
     def message(self, row: Any, cache: dict[int, _PrivateChat]) -> SourceObservation | None:
@@ -303,6 +320,11 @@ class TelegramTaskExtension:
         formatted = content.get("text")
         if type(formatted) is not dict or type(formatted.get("text")) is not str:
             raise ValueError("telegram_task_source_invalid")
+        human = directly_authored(row)
+        if plan.telegram_match == "peer_dialogue" and not human:
+            # Keep a gap in the two-sided history. Otherwise a different speaker's
+            # acknowledgement could look adjacent to a proposal across the omitted row.
+            return None
         body = formatted["text"]
         self.admit_reference(chat_id, message_id)
         checked_chat = self.chat(chat_id, cache)
@@ -313,15 +335,31 @@ class TelegramTaskExtension:
             return None
         text, clipped = self.plain(body, 4000)
         self.require()
-        ref = (
-            "telegram:"
-            + hashlib.sha256(f"{request.request_id}:{chat_id}:{message_id}".encode()).hexdigest()[
-                :32
-            ]
+
+        def reference(identifier: int) -> str:
+            digest = hashlib.sha256(
+                f"{request.request_id}:{chat_id}:{identifier}".encode()
+            ).hexdigest()
+            return "telegram:" + digest[:32]
+
+        reply_ref = None
+        if (
+            reply is not None
+            and type(reply.get("chat_id")) is int
+            and reply["chat_id"] == chat_id
+            and type(reply.get("message_id")) is int
+            and reply["message_id"] > 0
+        ):
+            reply_ref = reference(reply["message_id"])
+        chronology_known = (
+            human and not row.get("edit_date") and (reply is None or reply_ref is not None)
         )
         return SourceObservation(
             source="telegram",
-            source_ref=ref,
+            source_ref=reference(message_id),
+            telegram_chat_index=checked_chat.snapshot_index,
+            telegram_outgoing=sender_id == self.account_id if chronology_known else None,
+            telegram_reply_to_ref=reply_ref,
             observed_at=self.now(),
             event_at=timestamp,
             title=checked_chat.title,
@@ -332,6 +370,22 @@ class TelegramTaskExtension:
 
     def resolve_peer(self, query: str, cache: dict[int, _PrivateChat]) -> tuple[int | None, str]:
         key = _name_key(query)
+        request = self.request
+        if request is not None and self.aliases is not None and self.account_id is not None:
+            owner_contact = (
+                task_agreement_contact(request)
+                or request.sender_literal
+                or named_incoming_contact(request.user_text.split(SOURCE_TASK_REFINEMENT)[0])
+            )
+            if owner_contact and normalized_literal(owner_contact) == key:
+                peer = self.aliases.resolve(self.account_id, key)
+                if peer is not None:
+                    self.peer_candidates = {peer}
+                    verified = self.chat(peer, cache)
+                    self.require()
+                    if verified is None or verified.title_changed or peer in self.touched_chats:
+                        return None, "peer_unresolved"
+                    return peer, ""
         handle = key[1:] if key.startswith("@") else None
         if handle is not None and (
             not 1 <= len(handle) <= 32
@@ -408,6 +462,7 @@ class TelegramTaskExtension:
             )
 
         self.resolved_peer = peer
+        dialogue = plan.telegram_match == "peer_dialogue"
         result = self.rpc(
             {
                 "@type": "getChatHistory",
@@ -453,14 +508,15 @@ class TelegramTaskExtension:
                 if type(sender) is dict and sender.get("@type") == "messageSenderUser"
                 else None
             )
+            outgoing = row.get("is_outgoing")
             if (
-                row.get("is_outgoing") is True
-                and type(user_id) is int
-                and user_id == self.account_id
+                type(outgoing) is not bool
+                or type(user_id) is not int
+                or user_id != (self.account_id if outgoing else peer)
             ):
-                continue
-            if row.get("is_outgoing") is not False or type(user_id) is not int or user_id != peer:
                 omitted = True
+                continue
+            if outgoing and not dialogue:
                 continue
             item = self.message(row, cache)
             if item is None:
@@ -470,15 +526,27 @@ class TelegramTaskExtension:
         # TDLib can return fewer than the requested rows even when history remains.
         # Only an older row proves the bounded page reached the start of this window.
         self.require()
+        complete = covered_window and not omitted
+        if dialogue:
+            if complete:
+                detail = "peer_dialogue"
+            elif omitted:
+                detail = "peer_dialogue_incomplete"
+            else:
+                # A gap outside this newest contiguous page does not erase
+                # a positively witnessed invitation, move or cancellation within it.
+                detail = "peer_dialogue_recent"
+        else:
+            detail = "peer_incoming" if complete else "peer_history_incomplete"
         return task_snapshot(
             request,
             plan,
             "telegram",
             self.now(),
             tuple(items),
-            status="searched" if covered_window and not omitted else "partial",
+            status="searched" if complete else "partial",
             more=not covered_window,
-            detail="peer_incoming" if covered_window and not omitted else "peer_history_incomplete",
+            detail=detail,
         )
 
     def command(self, value: dict[str, Any]) -> None:
@@ -558,7 +626,7 @@ class TelegramTaskExtension:
             # host has already concealed that surface; refuse a concurrently open one.
             if e.selected_chat is not None or e.page_id is not None:
                 raise ValueError("telegram_task_source_busy")
-            if plan.telegram_match == "peer":
+            if plan.telegram_match in {"peer", "peer_dialogue"}:
                 snapshot = self.peer_snapshot(query)
                 self.require()
                 self.emit(

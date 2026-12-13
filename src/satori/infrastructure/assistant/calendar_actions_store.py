@@ -316,6 +316,29 @@ class SQLiteCalendarActionStore:
                 (data, str(record.proposal.command.request_id)),
             )
 
+    def repropose_unclaimed(self, record: CalendarActionRecord, *, expected_revision: int) -> None:
+        """Replace only a pre-dispatch review with a fresh review of identical fields."""
+        data = self._serialized(record)
+        request_id = record.proposal.command.request_id
+        with self._transaction():
+            previous = self.get(request_id)
+            if previous is None or previous.revision != expected_revision:
+                raise CalendarActionError("calendar_action_concurrent_update")
+            if (
+                previous.state not in {"proposed", "approved"}
+                or previous.attempt is not None
+                or record.state != "proposed"
+                or record.revision != previous.revision + 1
+                or record.proposal.command != previous.proposal.command
+                or not record.proposal.scope.same_resource(previous.proposal.scope)
+                or record.proposal.payload_digest != previous.proposal.payload_digest
+                or record.updated_at < previous.updated_at
+            ):
+                raise CalendarActionError("calendar_action_store_invalid")
+            self._db.execute(
+                "UPDATE actions SET data=? WHERE request_id=?", (data, str(request_id))
+            )
+
     def recover_inflight(self, now: datetime) -> None:
         now = require_utc(now)
         for record in self._records():

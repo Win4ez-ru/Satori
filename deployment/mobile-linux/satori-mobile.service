@@ -1,0 +1,46 @@
+[Unit]
+Description=Satori mobile calendar
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=satori-mobile
+Group=satori-mobile
+UMask=0077
+StateDirectory=satori-mobile
+StateDirectoryMode=0700
+RuntimeDirectory=satori-mobile
+RuntimeDirectoryMode=0700
+WorkingDirectory=/var/lib/satori-mobile
+Environment=SATORI_MOBILE_BIND=127.0.0.1
+Environment=SATORI_MOBILE_PORT=8766
+ExecStart=/opt/satori-mobile/venv/bin/python -I -B /opt/satori-mobile/satori_service.py serve
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+MemoryHigh=240M
+MemoryMax=320M
+MemorySwapMax=0
+CPUQuota=30%
+TasksMax=64
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

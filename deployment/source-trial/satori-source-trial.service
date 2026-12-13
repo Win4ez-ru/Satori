@@ -1,0 +1,32 @@
+[Unit]
+Description=Satori isolated test account service
+Requires=satori-source-trial.socket
+After=satori-source-trial.socket
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=3s
+DynamicUser=yes
+User=satori-source-trial
+StateDirectory=satori-source-trial
+StateDirectoryMode=0700
+UMask=0077
+LoadCredentialEncrypted=accounts-key:/etc/credstore.encrypted/satori-source-trial.key
+ExecStart=/opt/satori-mobile/venv/bin/python -I -B /opt/satori-source-trial/current/source_service.py
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+InaccessiblePaths=-/var/lib/satori-mobile -/run/satori-mobile
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+MemoryMax=300M
+CPUQuota=30%
+TasksMax=64
+LimitCORE=0
+StandardOutput=null
+StandardError=null

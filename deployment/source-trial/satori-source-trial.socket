@@ -1,0 +1,9 @@
+[Unit]
+Description=Satori private test account control
+[Socket]
+ListenStream=/run/satori-source-trial.sock
+SocketUser=satori-admin
+SocketMode=0600
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target

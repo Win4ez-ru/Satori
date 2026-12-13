@@ -245,7 +245,7 @@ def test_private_cli_explicit_profile_wires_exact_budget_models_without_dispatch
 
     monkeypatch.setenv("SATORI_OPENAI_API_KEY", "synthetic-cli-key-never-log")
     monkeypatch.setenv("SATORI_OPENAI_MODEL_PROFILE", "all_luna")
-    monkeypatch.setattr("satori.server.__main__.budget_model_for_role", record)
+    monkeypatch.setattr("satori.server.provider_attestation.budget_model_for_role", record)
     monkeypatch.setattr(
         "satori.infrastructure.providers.openai_http.OpenAIHttpClient.post_json",
         lambda *_a, **_k: pytest.fail("check must not dispatch"),

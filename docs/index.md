@@ -1,5 +1,8 @@
 # Satori documentation
 
+- [Product development plan](../PLAN.md)
+- [Mac, iOS and Linux build checks](platform-builds.md)
+
 - [Current release and verification](progress.md)
 - [Product constitution](../PROJECT_SATORI.md)
 - [Architecture](architecture.md) and [state model](state-model.md)

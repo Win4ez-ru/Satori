@@ -20,6 +20,7 @@ from urllib.request import HTTPSHandler, ProxyHandler, Request
 import pytest
 
 from satori.desktop.voice import models
+from tests.voice_model_checks import assert_destination_unchanged
 
 
 class FakeResponse(io.BytesIO):
@@ -206,10 +207,15 @@ def test_existing_incomplete_or_unrelated_destination_is_preserved(
     before = destination.lstat()
     with pytest.raises(models.VoiceModelError, match="model_destination_exists"):
         models.setup_model_directory(destination)
-    assert destination.lstat() == before
+    assert_destination_unchanged(destination, before)
     assert not opener.requests
     if existing == "directory":
+        assert list(destination.iterdir()) == [destination / "keep.txt"]
         assert (destination / "keep.txt").read_text() == "private unrelated content"
+    elif existing == "file":
+        assert destination.read_text() == "private unrelated content"
+    else:
+        assert destination.readlink() == tmp_path / "absent"
     assert list(tmp_path.iterdir()) == [destination]
 
 
